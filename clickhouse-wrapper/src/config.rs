@@ -79,6 +79,54 @@ pub struct Config {
     pub shutdown_timeout_secs: u64,
     /// `Some` when `CLICKHOUSE_REPLICATION_ENABLED=true`.
     pub replication: Option<ReplicationConfig>,
+    /// `Some` when `CLICKHOUSE_BACKUP_BUCKET` is set (backup.rs).
+    pub backup: Option<BackupConfig>,
+    /// `Some` when `CLICKHOUSE_RESTORE_FROM_BUCKET` is set (backup.rs).
+    pub restore: Option<RestoreConfig>,
+}
+
+/// A folder in an S3 bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Location {
+    /// `https://host`, no trailing slash.
+    pub endpoint: String,
+    pub bucket: String,
+    pub key: String,
+    pub secret: String,
+    /// Folder inside the bucket, no slash at either end.
+    pub path: String,
+}
+
+impl S3Location {
+    /// Path-style URL of the folder, with the trailing slash a disk needs.
+    pub fn url(&self) -> String {
+        format!("{}/{}/{}/", self.endpoint, self.bucket, self.path)
+    }
+}
+
+/// The user the wrapper runs its backup and restore queries as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub user: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupConfig {
+    pub location: S3Location,
+    /// Seconds between full backups.
+    pub full_every: u64,
+    /// Seconds between incremental backups; `None` takes full backups only.
+    pub incremental_every: Option<u64>,
+    pub credentials: Credentials,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreConfig {
+    pub location: S3Location,
+    /// The backup to restore, as the source logged it: `<chain>/<backup>`.
+    pub backup: String,
+    pub credentials: Credentials,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +192,27 @@ impl Config {
             None
         };
 
+        let get = |name: &str| std::env::var(name).ok();
+        let restore = restore_from(&get)?;
+        let backup = match backup_from(&get) {
+            Ok(backup) => backup,
+            // A database that will not start because its backups are
+            // misconfigured is worse than one that runs without them.
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "backups are off: bad configuration");
+                None
+            }
+        };
+        let (backup, restore) = if replication.is_some() && (backup.is_some() || restore.is_some())
+        {
+            tracing::warn!(
+                "backup and restore are not supported with replication on yet: both are off"
+            );
+            (None, None)
+        } else {
+            (backup, restore)
+        };
+
         Ok(Self {
             data_dir: PathBuf::from(String::env_or(
                 "CLICKHOUSE_DATA_DIR",
@@ -156,8 +225,154 @@ impl Config {
             tls,
             shutdown_timeout_secs: u64::env_parse("CLICKHOUSE_SHUTDOWN_TIMEOUT", 60),
             replication,
+            backup,
+            restore,
         })
     }
+}
+
+/// `CLICKHOUSE_BACKUP_*`. `None` when no bucket is set.
+pub fn backup_from(get: &impl Fn(&str) -> Option<String>) -> Result<Option<BackupConfig>> {
+    let Some(location) = s3_location(get, "CLICKHOUSE_BACKUP_")? else {
+        return Ok(None);
+    };
+    let full_every = match get("CLICKHOUSE_BACKUP_FULL_EVERY") {
+        Some(raw) => match duration_secs(&raw)? {
+            Some(secs) => secs,
+            None => bail!("CLICKHOUSE_BACKUP_FULL_EVERY cannot be off"),
+        },
+        None => 24 * 3600,
+    };
+    let incremental_every = match get("CLICKHOUSE_BACKUP_INCREMENTAL_EVERY") {
+        Some(raw) => duration_secs(&raw)?,
+        None => Some(3600),
+    };
+    Ok(Some(BackupConfig {
+        location,
+        full_every,
+        // An incremental that is not more frequent than the full is never due.
+        incremental_every: incremental_every.filter(|every| *every < full_every),
+        credentials: credentials(get)?,
+    }))
+}
+
+/// `CLICKHOUSE_RESTORE_FROM_*` and `CLICKHOUSE_RESTORE_BACKUP`. `None` when
+/// no bucket is set.
+pub fn restore_from(get: &impl Fn(&str) -> Option<String>) -> Result<Option<RestoreConfig>> {
+    let Some(location) = s3_location(get, "CLICKHOUSE_RESTORE_FROM_")? else {
+        return Ok(None);
+    };
+    let backup = get("CLICKHOUSE_RESTORE_BACKUP").unwrap_or_default();
+    let backup = backup.trim().trim_matches('/');
+    if !is_bucket_path(backup) {
+        bail!("CLICKHOUSE_RESTORE_BACKUP must name the backup to restore, as <chain>/<backup>");
+    }
+    Ok(Some(RestoreConfig {
+        location,
+        backup: backup.to_string(),
+        credentials: credentials(get)?,
+    }))
+}
+
+fn credentials(get: &impl Fn(&str) -> Option<String>) -> Result<Credentials> {
+    let Some(password) = get("CLICKHOUSE_PASSWORD").filter(|p| !p.is_empty()) else {
+        bail!("CLICKHOUSE_PASSWORD must be set for backup and restore");
+    };
+    Ok(Credentials {
+        user: get("CLICKHOUSE_USER")
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "default".to_string()),
+        password,
+    })
+}
+
+/// The bucket variables under a prefix (`BUCKET`, `KEY`, `SECRET`,
+/// `ENDPOINT`, `PATH`). `None` when `BUCKET` is unset or empty; an error when
+/// it is set and another one is missing or malformed. `REGION` is not read:
+/// the server signs requests without one.
+pub fn s3_location(
+    get: &impl Fn(&str) -> Option<String>,
+    prefix: &str,
+) -> Result<Option<S3Location>> {
+    let value = |suffix: &str| {
+        get(&format!("{prefix}{suffix}"))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(bucket) = value("BUCKET") else {
+        return Ok(None);
+    };
+    if !is_hostname(&bucket) {
+        bail!("{prefix}BUCKET is not a bucket name");
+    }
+    let (Some(key), Some(secret)) = (value("KEY"), value("SECRET")) else {
+        bail!("{prefix}KEY and {prefix}SECRET must be set with {prefix}BUCKET");
+    };
+    let Some(endpoint) = value("ENDPOINT") else {
+        bail!("{prefix}ENDPOINT must be set with {prefix}BUCKET");
+    };
+    let endpoint = endpoint.trim_end_matches('/').to_string();
+    let host = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"));
+    let is_host = |h: &str| match h.rsplit_once(':') {
+        Some((name, port)) => is_hostname(name) && port.parse::<u16>().is_ok(),
+        None => is_hostname(h),
+    };
+    if !host.is_some_and(is_host) {
+        bail!("{prefix}ENDPOINT must be http(s)://host, with no path");
+    }
+    let path = value("PATH").unwrap_or_else(|| "clickhouse".to_string());
+    let path = path.trim_matches('/').to_string();
+    if !is_bucket_path(&path) {
+        bail!("{prefix}PATH must be a folder name made of letters, digits, '.', '_', '-' and '/'");
+    }
+    Ok(Some(S3Location {
+        endpoint,
+        bucket,
+        key,
+        secret,
+        path,
+    }))
+}
+
+/// A key prefix the wrapper will put in a URL and in a query: segments of
+/// letters, digits, `.`, `_` and `-`, none of them `.` or `..`.
+pub fn is_bucket_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+}
+
+/// `30s`, `15m`, `6h`, `7d`, or a bare number of seconds. `None` for `0` and
+/// `off`.
+pub fn duration_secs(raw: &str) -> Result<Option<u64>> {
+    let raw = raw.trim().to_lowercase();
+    if raw == "off" {
+        return Ok(None);
+    }
+    let (digits, unit) = match raw.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((at, _)) => raw.split_at(at),
+        None => (raw.as_str(), "s"),
+    };
+    let scale = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => bail!("bad duration {raw:?}: use a number followed by s, m, h or d"),
+    };
+    let Ok(count) = digits.parse::<u64>() else {
+        bail!("bad duration {raw:?}: use a number followed by s, m, h or d");
+    };
+    Ok(count.checked_mul(scale).filter(|secs| *secs > 0))
 }
 
 fn replication_from_env() -> Result<ReplicationConfig> {
@@ -324,6 +539,139 @@ mod tests {
         assert_eq!(mode(Some("Keeper")).unwrap(), Mode::Keeper);
         assert_eq!(mode(Some("edge")).unwrap(), Mode::Edge);
         assert!(mode(Some("proxy")).is_err());
+    }
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    const BUCKET: &[(&str, &str)] = &[
+        ("CLICKHOUSE_PASSWORD", "pw"),
+        ("CLICKHOUSE_BACKUP_BUCKET", "my-bucket-abc123"),
+        ("CLICKHOUSE_BACKUP_KEY", "key"),
+        ("CLICKHOUSE_BACKUP_SECRET", "secret"),
+        ("CLICKHOUSE_BACKUP_ENDPOINT", "https://t3.storageapi.dev/"),
+    ];
+
+    #[test]
+    fn no_bucket_means_no_backup_and_no_restore() {
+        let get = env(&[("CLICKHOUSE_PASSWORD", "pw"), ("CLICKHOUSE_BACKUP_BUCKET", " ")]);
+        assert_eq!(backup_from(&get).unwrap(), None);
+        assert_eq!(restore_from(&get).unwrap(), None);
+    }
+
+    #[test]
+    fn a_bucket_gives_a_daily_full_and_an_hourly_incremental() {
+        let backup = backup_from(&env(BUCKET)).unwrap().unwrap();
+        assert_eq!(
+            backup.location.url(),
+            "https://t3.storageapi.dev/my-bucket-abc123/clickhouse/"
+        );
+        assert_eq!(backup.full_every, 86400);
+        assert_eq!(backup.incremental_every, Some(3600));
+        assert_eq!(backup.credentials.user, "default");
+    }
+
+    #[test]
+    fn the_schedule_and_the_folder_can_be_set() {
+        let mut pairs = BUCKET.to_vec();
+        pairs.extend([
+            ("CLICKHOUSE_BACKUP_PATH", "/prod/ch/"),
+            ("CLICKHOUSE_BACKUP_FULL_EVERY", "7d"),
+            ("CLICKHOUSE_BACKUP_INCREMENTAL_EVERY", "off"),
+            ("CLICKHOUSE_USER", "admin"),
+        ]);
+        let backup = backup_from(&env(&pairs)).unwrap().unwrap();
+        assert_eq!(backup.location.path, "prod/ch");
+        assert_eq!(backup.full_every, 7 * 86400);
+        assert_eq!(backup.incremental_every, None);
+        assert_eq!(backup.credentials.user, "admin");
+    }
+
+    #[test]
+    fn an_incremental_no_more_frequent_than_the_full_is_dropped() {
+        let mut pairs = BUCKET.to_vec();
+        pairs.extend([
+            ("CLICKHOUSE_BACKUP_FULL_EVERY", "1h"),
+            ("CLICKHOUSE_BACKUP_INCREMENTAL_EVERY", "1h"),
+        ]);
+        let backup = backup_from(&env(&pairs)).unwrap().unwrap();
+        assert_eq!(backup.incremental_every, None);
+    }
+
+    #[test]
+    fn a_bucket_with_a_missing_or_malformed_part_is_an_error() {
+        for (name, value) in [
+            ("CLICKHOUSE_BACKUP_KEY", ""),
+            ("CLICKHOUSE_BACKUP_SECRET", ""),
+            ("CLICKHOUSE_BACKUP_ENDPOINT", ""),
+            ("CLICKHOUSE_BACKUP_ENDPOINT", "t3.storageapi.dev"),
+            ("CLICKHOUSE_BACKUP_ENDPOINT", "https://t3.storageapi.dev/bucket"),
+            ("CLICKHOUSE_BACKUP_BUCKET", "a/b"),
+            ("CLICKHOUSE_BACKUP_PATH", "a/../b"),
+            ("CLICKHOUSE_BACKUP_PATH", "a'b"),
+            ("CLICKHOUSE_BACKUP_FULL_EVERY", "off"),
+            ("CLICKHOUSE_BACKUP_FULL_EVERY", "soon"),
+            ("CLICKHOUSE_PASSWORD", ""),
+        ] {
+            let mut pairs: Vec<_> = BUCKET.iter().filter(|(k, _)| *k != name).copied().collect();
+            pairs.push((name, value));
+            assert!(backup_from(&env(&pairs)).is_err(), "{name}={value:?}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_may_carry_a_port() {
+        let mut pairs: Vec<_> = BUCKET
+            .iter()
+            .filter(|(k, _)| *k != "CLICKHOUSE_BACKUP_ENDPOINT")
+            .copied()
+            .collect();
+        pairs.push(("CLICKHOUSE_BACKUP_ENDPOINT", "http://minio:9000"));
+        let backup = backup_from(&env(&pairs)).unwrap().unwrap();
+        assert_eq!(backup.location.url(), "http://minio:9000/my-bucket-abc123/clickhouse/");
+    }
+
+    #[test]
+    fn a_restore_needs_the_name_of_a_backup() {
+        let source = [
+            ("CLICKHOUSE_PASSWORD", "pw"),
+            ("CLICKHOUSE_RESTORE_FROM_BUCKET", "my-bucket-abc123"),
+            ("CLICKHOUSE_RESTORE_FROM_KEY", "key"),
+            ("CLICKHOUSE_RESTORE_FROM_SECRET", "secret"),
+            ("CLICKHOUSE_RESTORE_FROM_ENDPOINT", "https://t3.storageapi.dev"),
+        ];
+        assert!(restore_from(&env(&source)).is_err());
+
+        let mut pairs = source.to_vec();
+        pairs.push(("CLICKHOUSE_RESTORE_BACKUP", "/20261207T233000Z/incr-20261208T003000Z"));
+        let restore = restore_from(&env(&pairs)).unwrap().unwrap();
+        assert_eq!(restore.backup, "20261207T233000Z/incr-20261208T003000Z");
+
+        for bad in ["a') TO x --", "../other", "a//b"] {
+            let mut pairs = source.to_vec();
+            pairs.push(("CLICKHOUSE_RESTORE_BACKUP", bad));
+            assert!(restore_from(&env(&pairs)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn durations_take_a_unit() {
+        assert_eq!(duration_secs("30").unwrap(), Some(30));
+        assert_eq!(duration_secs("30s").unwrap(), Some(30));
+        assert_eq!(duration_secs(" 15M ").unwrap(), Some(900));
+        assert_eq!(duration_secs("6h").unwrap(), Some(21600));
+        assert_eq!(duration_secs("7d").unwrap(), Some(604800));
+        assert_eq!(duration_secs("0").unwrap(), None);
+        assert_eq!(duration_secs("off").unwrap(), None);
+        assert!(duration_secs("1w").is_err());
+        assert!(duration_secs("h").is_err());
+        assert!(duration_secs("-5m").is_err());
     }
 
     #[test]

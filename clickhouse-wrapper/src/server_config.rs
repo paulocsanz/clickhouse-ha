@@ -190,12 +190,17 @@ pub fn write(config: &Config, tls: Option<&TlsFiles>) -> Result<()> {
 }
 
 fn write_to(config_d: &Path, xml: &str) -> Result<()> {
+    write_drop_in(config_d, DROP_IN_NAME, xml)
+}
+
+/// A drop-in only the server user reads.
+pub fn write_drop_in(config_d: &Path, name: &str, xml: &str) -> Result<()> {
     std::fs::create_dir_all(config_d)
         .with_context(|| format!("failed to create {}", config_d.display()))?;
-    let path = config_d.join(DROP_IN_NAME);
+    let path = config_d.join(name);
     std::fs::write(&path, xml).with_context(|| format!("failed to write {}", path.display()))?;
-    // The drop-in can carry the cluster's credentials: the server user reads
-    // it, nobody else does.
+    // The drop-in can carry the cluster's or a bucket's credentials: the
+    // server user reads it, nobody else does.
     crate::tls::hand_to_server_user(config_d, &[&path])?;
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o640))
         .with_context(|| format!("failed to restrict {}", path.display()))

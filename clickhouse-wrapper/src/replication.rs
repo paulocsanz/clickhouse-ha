@@ -31,9 +31,10 @@
 //! both engines; only the metadata files change. This node keeps what it
 //! held: rows another replica had not yet sent it are not here.
 
+use crate::client::Client;
 use crate::config::ReplicationConfig;
 use crate::server_config::KEEPER_DATABASES;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -367,41 +368,21 @@ impl ReplicationState {
 
 pub struct Reconciler {
     config: ReplicationConfig,
-    http_port: u16,
-    client: reqwest::Client,
+    client: Client,
     state: Arc<ReplicationState>,
 }
 
 impl Reconciler {
     pub fn new(config: ReplicationConfig, http_port: u16, state: Arc<ReplicationState>) -> Self {
         Self {
+            client: Client::new(http_port, &config.user, &config.password),
             config,
-            http_port,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .build()
-                .expect("a plain HTTP client always builds"),
             state,
         }
     }
 
     async fn query(&self, sql: &str) -> Result<String> {
-        let url = format!("http://127.0.0.1:{}/?database=system", self.http_port);
-        let response = self
-            .client
-            .post(url)
-            .header("X-ClickHouse-User", &self.config.user)
-            .header("X-ClickHouse-Key", &self.config.password)
-            .body(sql.to_string())
-            .send()
-            .await
-            .context("the server did not answer")?;
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!("{}", body.lines().next().unwrap_or("query failed"));
-        }
-        Ok(body)
+        self.client.query(sql).await
     }
 
     async fn local_databases(&self) -> Result<Vec<LocalDatabase>> {

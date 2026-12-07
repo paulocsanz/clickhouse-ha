@@ -13,9 +13,14 @@
 //!   5. With replication on, declare the databases on the volume replicated
 //!      (replication.rs) and write the Keeper and replica settings. With it
 //!      off, declare any replicated database on the volume standalone again.
-//!   6. Start the health server (/health, /role), 503 until the server answers.
-//!   7. Spawn the upstream entrypoint and supervise it.
+//!   6. With a bucket set, declare it to the server as a backup disk
+//!      (backup.rs).
+//!   7. Start the health server (/health, /role), 503 until the server answers.
+//!   8. Spawn the upstream entrypoint and supervise it. Once the server
+//!      answers, restore the backup asked for, then take backups on schedule.
 
+mod backup;
+mod client;
 mod config;
 mod edge;
 mod health_server;
@@ -90,6 +95,7 @@ async fn run_server(args: &[String]) -> Result<()> {
         }
     }
     server_config::write(&config, tls_files.as_ref())?;
+    backup::write_disks(&config)?;
 
     let replication_state = config
         .replication
@@ -100,6 +106,10 @@ async fn run_server(args: &[String]) -> Result<()> {
     if let (Some(replication), Some(replication_state)) = (&config.replication, replication_state) {
         let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state);
         tokio::spawn(reconciler.run_forever());
+    }
+
+    if let Some(runner) = backup::Runner::new(&config) {
+        tokio::spawn(runner.run_forever());
     }
 
     let child = process_manager::spawn_server(args, config.replication.is_some())?;
