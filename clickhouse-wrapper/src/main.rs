@@ -11,7 +11,8 @@
 //!   4. Write the server drop-in: console JSON logs, TLS listeners
 //!      (server_config.rs).
 //!   5. With replication on, declare the databases on the volume replicated
-//!      (replication.rs) and write the Keeper and replica settings.
+//!      (replication.rs) and write the Keeper and replica settings. With it
+//!      off, declare any replicated database on the volume standalone again.
 //!   6. Start the health server (/health, /role), 503 until the server answers.
 //!   7. Spawn the upstream entrypoint and supervise it.
 
@@ -77,8 +78,16 @@ async fn run_server(args: &[String]) -> Result<()> {
     };
     // Only the node that registers databases converts them: on a join-only
     // replica a converted database would have nobody to register it.
-    if config.replication.as_ref().is_some_and(|r| !r.join_only) {
-        replication::convert_offline(&config.data_dir)?;
+    match &config.replication {
+        Some(replication) if !replication.join_only => {
+            replication::convert_offline(&config.data_dir)?;
+        }
+        Some(_) => {}
+        // Replication was on and no longer is: a replicated database cannot
+        // load without Keeper, so the volume goes back to standalone.
+        None => {
+            replication::revert_offline(&config.data_dir)?;
+        }
     }
     server_config::write(&config, tls_files.as_ref())?;
 

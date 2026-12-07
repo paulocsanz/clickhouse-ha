@@ -220,9 +220,43 @@ check "the wrapper refuses to start" eventually 20 bash -c \
 	"[ \"\$(docker inspect -f '{{.State.Status}}' $PREFIX-open)\" = exited ] && docker logs $PREFIX-open 2>&1 | grep -q 'CLICKHOUSE_INTERSERVER_PASSWORD must be set'"
 docker rm -fv "$PREFIX-open" >/dev/null
 
+echo "== replication turned off: the first replica is standalone again"
+docker stop -t 60 "$S1" >/dev/null
+docker rm "$S1" >/dev/null
+docker rm -f "$S2" "$S3" "$EDGE" "$K1" "$K2" "$K3" >/dev/null
+run "$S1" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_DB=app
+check "/health answers 200 with no Keeper around" wait_healthy "$S1"
+is "its databases are plain again" "$(query "$S1" "SELECT engine FROM system.databases WHERE name IN ('app', 'default') ORDER BY name" | paste -sd, -)" "Atomic,Atomic"
+is "ReplicatedMergeTree is MergeTree again" "$(engine_of "$S1" app events)" "MergeTree"
+is "and so is its ReplacingMergeTree form" "$(engine_of "$S1" app latest)" "ReplacingMergeTree"
+is "every row is still there" "$(query "$S1" "SELECT count() FROM app.events")" "100015"
+is "the view answers" "$(query "$S1" "SELECT c FROM app.total")" "100015"
+is "the Log table kept its row" "$(query "$S1" "SELECT count() FROM app.local_only")" "1"
+is "nothing is replicated" "$(query "$S1" "SELECT count() FROM system.replicas")" "0"
+query "$S1" "INSERT INTO app.events SELECT number + 2000000, 'standalone' FROM numbers(5)"
+query "$S1" "CREATE TABLE app.plain_again (x UInt8) ENGINE = MergeTree ORDER BY x"
+is "it takes writes and plain tables" "$(query "$S1" "SELECT count() FROM app.events")" "100020"
+S1_LOG=$(docker logs "$S1" 2>&1)
+is "its log has no error" "$(grep -c '"level":"error"' <<<"$S1_LOG" || true)" "0"
+
+echo "== and on again, with new Keeper nodes"
+docker stop -t 60 "$S1" >/dev/null
+docker rm "$S1" >/dev/null
+docker volume rm "$K1" "$K2" "$K3" "$S2" "$S3" >/dev/null
+keeper "$K1"
+keeper "$K2"
+keeper "$K3"
+for k in "$K1" "$K2" "$K3"; do check "$k: /health answers 200" wait_healthy "$k" 60; done
+replica "$S1"
+check "the first replica is healthy" wait_healthy "$S1"
+is "its tables are replicated again" "$(engine_of "$S1" app events),$(engine_of "$S1" app plain_again)" "ReplicatedMergeTree,ReplicatedMergeTree"
+replica "$S2" -e CLICKHOUSE_REPLICA_JOIN_ONLY=true
+check "a new replica is healthy" wait_healthy "$S2"
+check "and has every row, the standalone ones included" eventually 60 count_is "$S2" app.events 100020
+
 echo "== a cluster with no data, every node started at once"
 docker ps -aq --filter "label=$LABEL" --filter "name=$PREFIX-s" | xargs -r docker rm -f >/dev/null
-docker rm -f "$EDGE" "$K1" "$K2" "$K3" >/dev/null
+docker rm -f "$K1" "$K2" "$K3" >/dev/null
 docker volume ls -q --filter "label=$LABEL" | xargs -r docker volume rm >/dev/null
 keeper "$K1"
 keeper "$K2"

@@ -83,6 +83,16 @@ What turning replication on does to a server that has data, with no query from y
   on. Create it as `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other
   replicas pick it up within seconds.
 
+Turning replication off (removing `CLICKHOUSE_REPLICATION_ENABLED`, which is what reverting the cluster to a
+standalone service does) is the same thing backwards, at the next start:
+
+- Every `Replicated` database is declared `Atomic` again and every `Replicated*MergeTree` table gets its plain
+  engine back. Only the metadata files change; the rows stay where they are.
+- The server keeps what it held. Replication is asynchronous: rows written through another replica moments before
+  are not here if they had not arrived. Stop writing, and wait for `/health` to answer 200, before you turn it off.
+- To turn replication on again the Keeper nodes must be new ones. With the old Keeper data the server refuses to
+  start ("Found existing ZooKeeper path ... Table will not be converted"), and nothing is lost.
+
 A replica reports unhealthy while it is joining or more than `CLICKHOUSE_MAX_REPLICA_DELAY` seconds (default 60)
 behind, so the edge does not send it clients. The edge keeps every client on one replica and moves to the next
 when that one fails: replication is asynchronous, and a client spread across replicas could miss its own write.
@@ -107,7 +117,6 @@ a standalone server with data turned into a replica, more replicas, the edge, an
 
 ## Not done yet
 
-- Going back from a cluster to a standalone server. The tables stay `Replicated` and need Keeper.
 - Authentication on Keeper. Anything on the private network of the environment can reach port 9181.
 - One certificate authority for the cluster. Each replica has its own, so a client that verifies TLS through the
   edge has to trust all of them.
