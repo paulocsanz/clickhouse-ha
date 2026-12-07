@@ -1,0 +1,75 @@
+//! Supervision of the ClickHouse server process.
+//!
+//! The wrapper spawns the upstream entrypoint, which prepares the data
+//! directory, writes the user from `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD`,
+//! runs first-boot initialization and then replaces itself with the server.
+//! The container lives and dies with that child.
+
+use crate::logs;
+use anyhow::{Context, Result};
+use nix::sys::signal::{self, Signal};
+use nix::unistd::Pid;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+use tokio::signal::unix::{signal, SignalKind};
+use tracing::{error, info, warn};
+
+pub const UPSTREAM_ENTRYPOINT: &str = "/entrypoint.sh";
+
+/// Spawn `/entrypoint.sh [args...]`. stderr is piped so the server's console
+/// log can be relayed in the platform's shape (logs.rs); stdout is inherited.
+pub fn spawn_server(args: &[String]) -> Result<Child> {
+    info!(?args, "starting the upstream entrypoint");
+    let mut child = Command::new(UPSTREAM_ENTRYPOINT)
+        .args(args)
+        .stderr(Stdio::piped())
+        .kill_on_drop(false)
+        .spawn()
+        .context("failed to spawn the upstream entrypoint")?;
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(logs::relay(stderr));
+    }
+    Ok(child)
+}
+
+/// Forward SIGTERM/SIGINT to the server and wait for it to stop; exit with a
+/// failure code if it stops on its own.
+pub async fn supervise(mut child: Child, shutdown_timeout: Duration) -> Result<()> {
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let pid = child.id().map(|id| Pid::from_raw(id as i32));
+
+    tokio::select! {
+        status = child.wait() => {
+            let code = match status {
+                Ok(s) => {
+                    error!(code = s.code(), "clickhouse exited unexpectedly");
+                    s.code().unwrap_or(1)
+                }
+                Err(e) => {
+                    error!(error = %format!("{e:#}"), "clickhouse wait error");
+                    1
+                }
+            };
+            // An unasked exit must never look like success: under an
+            // on-failure restart policy a clean 0 here would leave the
+            // database down until someone redeploys.
+            std::process::exit(if code == 0 { 1 } else { code });
+        }
+        _ = sigterm.recv() => info!("received SIGTERM, shutting down"),
+        _ = sigint.recv() => info!("received SIGINT, shutting down"),
+    }
+
+    if let Some(pid) = pid {
+        let _ = signal::kill(pid, Signal::SIGTERM);
+        tokio::select! {
+            _ = child.wait() => {}
+            _ = tokio::time::sleep(shutdown_timeout) => {
+                warn!("clickhouse did not exit in time, killing it");
+                let _ = child.kill().await;
+            }
+        }
+    }
+    std::process::exit(0);
+}
