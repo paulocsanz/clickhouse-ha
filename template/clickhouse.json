@@ -67,7 +67,16 @@
         "ed9c447c-d34d-4f69-9c02-2c463c3c15db": {
           "mountPath": "/var/lib/clickhouse"
         }
-      }
+      },
+      "databaseSpec": {
+        "protocol": "clickhouse",
+        "credentials": {
+          "user": "CLICKHOUSE_USER",
+          "password": "CLICKHOUSE_PASSWORD",
+          "database": "CLICKHOUSE_DB"
+        }
+      },
+      "haTemplateCode": "M1K77A"
     }
   }
 }
