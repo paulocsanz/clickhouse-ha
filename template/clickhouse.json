@@ -1,0 +1,73 @@
+{
+  "services": {
+    "ed9c447c-d34d-4f69-9c02-2c463c3c15db": {
+      "icon": "https://devicons.railway.app/i/clickhouse.svg",
+      "name": "ClickHouse",
+      "build": {},
+      "deploy": {
+        "requiredMountPath": "/var/lib/clickhouse"
+      },
+      "source": {
+        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+      },
+      "variables": {
+        "CLICKHOUSE_USER": {
+          "isOptional": false,
+          "description": "User created at boot.",
+          "defaultValue": "default"
+        },
+        "CLICKHOUSE_PASSWORD": {
+          "isOptional": false,
+          "description": "Password of the user. Applied on every boot, so changing it takes a redeploy.",
+          "defaultValue": "${{ secret(32, \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\") }}"
+        },
+        "CLICKHOUSE_DB": {
+          "isOptional": false,
+          "description": "Database created on first boot.",
+          "defaultValue": "railway"
+        },
+        "CLICKHOUSE_HOST": {
+          "isOptional": false,
+          "description": "Railway private domain name.",
+          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}"
+        },
+        "CLICKHOUSE_PORT": {
+          "isOptional": false,
+          "description": "HTTP interface port.",
+          "defaultValue": "8123"
+        },
+        "CLICKHOUSE_NATIVE_PORT": {
+          "isOptional": false,
+          "description": "Native protocol port.",
+          "defaultValue": "9000"
+        },
+        "CLICKHOUSE_URL": {
+          "isOptional": false,
+          "description": "Private URL of the HTTP interface.",
+          "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}"
+        },
+        "CLICKHOUSE_NATIVE_URL": {
+          "isOptional": false,
+          "description": "Private URL of the native protocol.",
+          "defaultValue": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}"
+        },
+        "SSL_CERT_DAYS": {
+          "isOptional": false,
+          "description": "Validity of the server certificate, in days.",
+          "defaultValue": "820"
+        },
+        "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": {
+          "isOptional": false,
+          "description": "Time the server gets to stop cleanly on a redeploy.",
+          "defaultValue": "60"
+        }
+      },
+      "networking": {},
+      "volumeMounts": {
+        "ed9c447c-d34d-4f69-9c02-2c463c3c15db": {
+          "mountPath": "/var/lib/clickhouse"
+        }
+      }
+    }
+  }
+}
