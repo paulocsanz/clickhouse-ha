@@ -64,7 +64,7 @@ replicas, three Keeper nodes and the edge. All of them run this image.
 
 | Service | Variables | |
 |---|---|---|
-| Replica | `CLICKHOUSE_REPLICATION_ENABLED=true`, `CLICKHOUSE_KEEPER_HOSTS` (`host:9181,...`), `CLICKHOUSE_INTERSERVER_PASSWORD` | Every replica holds all the data and takes reads and writes. One shard |
+| Replica | `CLICKHOUSE_REPLICATION_ENABLED=true`, `CLICKHOUSE_KEEPER_HOSTS` (`host:9181,...`), `CLICKHOUSE_INTERSERVER_PASSWORD` (required; the template generates it on `Keeper-1`, since a generated variable is skipped on a service that already exists) | Every replica holds all the data and takes reads and writes. One shard |
 | Added replica | the same, plus `CLICKHOUSE_REPLICA_JOIN_ONLY=true` | Joins the databases the first replica registered; never registers one itself |
 | Keeper | `CLICKHOUSE_MODE=keeper`, `KEEPER_RAFT_HOSTS` (the same hostnames in the same order on every node) | Client port 9181, Raft 9234, `/health` on 8080. A node's Raft id is its position in the list |
 | Edge | `CLICKHOUSE_MODE=edge`, `CLICKHOUSE_NODES` (replica hostnames) | 8123, 9000, 8443 and 9440 passed through to the first healthy replica; stats on 8404 |

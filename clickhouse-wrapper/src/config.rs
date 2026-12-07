@@ -90,7 +90,7 @@ pub struct ReplicationConfig {
     pub replica: String,
     /// The host the other replicas fetch parts from.
     pub interserver_host: String,
-    pub interserver_password: Option<String>,
+    pub interserver_password: String,
     /// A replica that only joins databases already registered in Keeper. The
     /// one node without it (the root) registers them.
     pub join_only: bool,
@@ -170,11 +170,16 @@ fn replication_from_env() -> Result<ReplicationConfig> {
         bail!("CLICKHOUSE_PASSWORD must be set when replication is on");
     }
     let non_empty = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    // Without it any service in the project could fetch table parts from a
+    // replica's interserver port.
+    let Some(interserver_password) = non_empty("CLICKHOUSE_INTERSERVER_PASSWORD") else {
+        bail!("CLICKHOUSE_INTERSERVER_PASSWORD must be set when replication is on");
+    };
     Ok(ReplicationConfig {
         keeper_hosts,
         replica: non_empty("RAILWAY_SERVICE_ID").unwrap_or_else(own_host),
         interserver_host: own_host(),
-        interserver_password: non_empty("CLICKHOUSE_INTERSERVER_PASSWORD"),
+        interserver_password,
         join_only: bool::env_bool("CLICKHOUSE_REPLICA_JOIN_ONLY", false),
         database: non_empty("CLICKHOUSE_DB"),
         max_delay_secs: u64::env_parse("CLICKHOUSE_MAX_REPLICA_DELAY", 60),

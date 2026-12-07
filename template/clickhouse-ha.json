@@ -58,7 +58,7 @@
           "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}}:9181,${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}}:9181,${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}:9181"
         },
         "CLICKHOUSE_INTERSERVER_PASSWORD": {
-          "defaultValue": "${{secret(32)}}"
+          "defaultValue": "${{Keeper-1.CLICKHOUSE_INTERSERVER_PASSWORD}}"
         },
         "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
           "defaultValue": "${{ClickHouse HA.RAILWAY_PRIVATE_DOMAIN}}"
@@ -226,6 +226,9 @@
         },
         "KEEPER_RAFT_HOSTS": {
           "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}"
+        },
+        "CLICKHOUSE_INTERSERVER_PASSWORD": {
+          "defaultValue": "${{secret(32)}}"
         }
       },
       "volumeMounts": {

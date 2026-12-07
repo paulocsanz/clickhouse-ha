@@ -210,6 +210,16 @@ check "/health answers 200" wait_healthy "$S3"
 check "it has every row" eventually 60 count_is "$S3" app.events 100015
 is "the three are one cluster" "$(query "$S3" "SELECT count() FROM system.clusters WHERE cluster = 'app'")" "3"
 
+S2_LOG=$(docker logs "$S2" 2>&1)
+is "the edge's probes leave no error in a replica's log" "$(grep -c 'Broken pipe' <<<"$S2_LOG" || true)" "0"
+
+echo "== replication without a password between the replicas"
+run "$PREFIX-open" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_REPLICATION_ENABLED=true \
+	-e "CLICKHOUSE_KEEPER_HOSTS=$KEEPER_HOSTS"
+check "the wrapper refuses to start" eventually 20 bash -c \
+	"[ \"\$(docker inspect -f '{{.State.Status}}' $PREFIX-open)\" = exited ] && docker logs $PREFIX-open 2>&1 | grep -q 'CLICKHOUSE_INTERSERVER_PASSWORD must be set'"
+docker rm -fv "$PREFIX-open" >/dev/null
+
 echo "== a cluster with no data, every node started at once"
 docker ps -aq --filter "label=$LABEL" --filter "name=$PREFIX-s" | xargs -r docker rm -f >/dev/null
 docker rm -f "$EDGE" "$K1" "$K2" "$K3" >/dev/null

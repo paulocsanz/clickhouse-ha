@@ -50,7 +50,9 @@ kept = {
 cluster = {
     "CLICKHOUSE_REPLICATION_ENABLED": "true",
     "CLICKHOUSE_KEEPER_HOSTS": ",".join(f"{domain(k)}:9181" for k in keepers),
-    "CLICKHOUSE_INTERSERVER_PASSWORD": "${{secret(32)}}",
+    # Generated on Keeper-1 and referenced here: applied on top of an existing
+    # service, a generated variable on the root is skipped.
+    "CLICKHOUSE_INTERSERVER_PASSWORD": "${{" + keepers[0] + ".CLICKHOUSE_INTERSERVER_PASSWORD}}",
     "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": domain(EDGE),
 }
 
@@ -148,6 +150,9 @@ for slot_id, name in zip(KEEPER_IDS, keepers):
                 ",".join(domain(k) for k in keepers) if name == keepers[0]
                 else "${{" + keepers[0] + ".KEEPER_RAFT_HOSTS}}"
             ),
+            # Keeper does not use it: the first Keeper holds the secret the
+            # replicas authenticate to each other with (see `cluster` above).
+            **({"CLICKHOUSE_INTERSERVER_PASSWORD": var("${{secret(32)}}")} if name == keepers[0] else {}),
         },
         "volumeMounts": {slot_id: {"mountPath": MOUNT}},
         "clusterRole": "internal",

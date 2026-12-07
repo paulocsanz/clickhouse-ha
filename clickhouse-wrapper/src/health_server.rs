@@ -69,8 +69,19 @@ impl AppState {
             return Err("clickhouse initializing");
         }
         let url = format!("http://127.0.0.1:{}/ping", self.http_port);
-        match self.client.get(url).send().await {
-            Ok(response) if response.status().is_success() => Ok(()),
+        let request = self.client.get(url);
+        // The ping runs to its end in its own task, answer read whole. A
+        // prober that hangs up early (HAProxy does) drops this handler, and a
+        // ping dropped halfway closes the socket while the server is still
+        // writing: the server logs that as an error, on every such probe.
+        let ping = tokio::spawn(async move {
+            let response = request.send().await.ok()?;
+            let answered = response.status().is_success();
+            response.bytes().await.ok()?;
+            Some(answered)
+        });
+        match ping.await {
+            Ok(Some(true)) => Ok(()),
             _ => Err("clickhouse not answering"),
         }
     }

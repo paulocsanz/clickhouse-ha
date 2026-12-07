@@ -121,19 +121,15 @@ fn render_replication(replication: &ReplicationConfig) -> String {
          \x20       <shard>1</shard>\n\
          \x20       <replica>{}</replica>\n\
          \x20   </macros>\n\
-         \x20   <interserver_http_host>{}</interserver_http_host>\n",
+         \x20   <interserver_http_host>{}</interserver_http_host>\n\
+         \x20   <interserver_http_credentials>\n\
+         \x20       <user>{CLUSTER_USER}</user>\n\
+         \x20       <password>{}</password>\n\
+         \x20   </interserver_http_credentials>\n",
         escape(&replication.replica),
-        escape(&replication.interserver_host)
+        escape(&replication.interserver_host),
+        escape(&replication.interserver_password)
     ));
-    if let Some(password) = &replication.interserver_password {
-        xml.push_str(&format!(
-            "    <interserver_http_credentials>\n\
-             \x20       <user>{CLUSTER_USER}</user>\n\
-             \x20       <password>{}</password>\n\
-             \x20   </interserver_http_credentials>\n",
-            escape(password)
-        ));
-    }
     xml
 }
 
@@ -265,7 +261,7 @@ mod tests {
             keeper_hosts: vec![("k1.internal".into(), 9181), ("k2.internal".into(), 9181)],
             replica: "svc-1".into(),
             interserver_host: "ch-1.internal".into(),
-            interserver_password: Some("a&b".into()),
+            interserver_password: "a&b".into(),
             join_only: false,
             database: Some("railway".into()),
             max_delay_secs: 60,
