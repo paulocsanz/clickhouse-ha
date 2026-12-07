@@ -11,6 +11,8 @@ HAProxy edge come next.
 | No password given | Starts, `default` user with an empty password reachable from loopback | Refuses to start |
 | Server log | Files inside the container at `trace`; nothing on stdout without a terminal | stdout, one JSON object per line with `level` and `message`, at `information`; no log files |
 | TLS | Off | HTTPS on 8443 and native protocol on 9440, next to the plain 8123 and 9000 |
+| Listen addresses | `::` and `0.0.0.0`; where `::` already takes IPv4, a warning per port on every start | One address when one covers every interface |
+| `clickhouse-client` in the container | Does not trust the server certificate | Trusts the CA on the volume, so a TLS connection to the service's own domain verifies |
 | Health | none | `GET :8080/health` and `GET :8080/role` |
 | Server stops on its own | Container exits with the server's code, 0 included | Container always exits with a failure |
 

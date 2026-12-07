@@ -81,7 +81,7 @@ echo "== first boot"
 VOLUME="$PREFIX-data"
 docker volume create --label "$LABEL" "$VOLUME" >/dev/null
 start "$PREFIX-a" "$VOLUME" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_DB=app \
-	-e RAILWAY_PRIVATE_DOMAIN=clickhouse.railway.internal
+	-e RAILWAY_PRIVATE_DOMAIN=clickhouse.railway.internal --hostname clickhouse.railway.internal
 A="$PREFIX-a"
 check "/health answers 200" wait_healthy "$A"
 [ "$(docker exec "$A" wget -qO- http://127.0.0.1:8080/role)" = '{"role":"primary"}' ] &&
@@ -102,6 +102,8 @@ check "the server writes no log file in the container" \
 	bash -c "! docker exec $A sh -c 'ls /var/log/clickhouse-server/*.log'"
 grep -q '"level":"debug"' <<<"$logs" &&
 	fail "the server logs at information, not trace" || pass "the server logs at information, not trace"
+grep -q 'Address already in use' <<<"$logs" &&
+	fail "no listen address is bound twice" || pass "no listen address is bound twice"
 
 echo "== TLS"
 TLS=/var/lib/clickhouse/railway-tls
@@ -114,6 +116,13 @@ check "the native TLS port takes queries" \
 	--accept-invalid-certificate --user default --password "$PASSWORD" --query "SELECT 1"
 check "the server key is not world-readable" \
 	bash -c "[ \"\$(docker exec $A stat -c %a $TLS/server.key)\" = 600 ]"
+# With CLICKHOUSE_HOST set, as the template sets it, the client goes to that
+# host and tries TLS first.
+[ "$(docker exec -e CLICKHOUSE_HOST=clickhouse.railway.internal "$A" clickhouse-client \
+	--user default --password "$PASSWORD" --query "SELECT 1")" = "1" ] &&
+	! docker logs "$A" 2>&1 | grep -q 'alert unknown ca' &&
+	pass "clickhouse-client in the container trusts the certificate" ||
+	fail "clickhouse-client in the container trusts the certificate"
 CA_BEFORE=$(fingerprint "$A" ca.crt)
 CERT_BEFORE=$(fingerprint "$A" server.crt)
 

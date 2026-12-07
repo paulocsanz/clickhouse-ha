@@ -117,7 +117,7 @@ mod tests {
         assert!(is_final_server(b"clickhouse-server\0--config-file=/etc/x.xml\0"));
         assert!(is_final_server(b"/usr/bin/clickhouse-server\0"));
         assert!(!is_final_server(b"/bin/bash\0/entrypoint.sh\0"));
-        assert!(!is_final_server(b"clickhouse\0su\0101:101\0clickhouse-server\0"));
+        assert!(!is_final_server(b"clickhouse\0su\x00101:101\0clickhouse-server\0"));
         assert!(!is_final_server(b""));
     }
 
