@@ -15,12 +15,18 @@
 //!   on `0.0.0.0`. Where `::` already takes IPv4 the second bind fails, and the
 //!   server logs a warning per port on every start.
 //!
+//! - **Replication**, when it is on: the Keeper nodes, this replica's macros,
+//!   the host the other replicas fetch from, and the shared interserver
+//!   credential. A drop-in in `users.d` makes a replicated database refuse a
+//!   table that would not replicate (`ENGINE = MergeTree`): the table would
+//!   exist on every replica with different rows on each.
+//!
 //! A second drop-in goes to the client's `config.d`: `clickhouse-client` picks
 //! the host from `CLICKHOUSE_HOST` and tries TLS first for a host that is not
 //! local. Without the CA it rejects the certificate, falls back to the plain
 //! port, and the server logs two errors per client call.
 
-use crate::config::Config;
+use crate::config::{Config, ReplicationConfig};
 use crate::tls::TlsFiles;
 use anyhow::{Context, Result};
 use std::io::ErrorKind;
@@ -29,6 +35,12 @@ use std::path::Path;
 
 pub const DROP_IN_NAME: &str = "railway.xml";
 pub const CLIENT_CONFIG_D: &str = "/etc/clickhouse-client/config.d";
+pub const USERS_D: &str = "/etc/clickhouse-server/users.d";
+/// Every replicated database lives under this path in Keeper.
+pub const KEEPER_DATABASES: &str = "/clickhouse/databases";
+/// The user the replicas of one cluster authenticate to each other as.
+const CLUSTER_USER: &str = "clickhouse";
+const PROFILE: &str = "railway_replicated";
 pub const HTTPS_PORT: u16 = 8443;
 pub const NATIVE_TLS_PORT: u16 = 9440;
 
@@ -45,7 +57,12 @@ pub fn single_listen_host() -> Option<&'static str> {
     }
 }
 
-pub fn render(log_level: &str, tls: Option<&TlsFiles>, listen_host: Option<&str>) -> String {
+pub fn render(
+    log_level: &str,
+    tls: Option<&TlsFiles>,
+    listen_host: Option<&str>,
+    replication: Option<&ReplicationConfig>,
+) -> String {
     let mut xml = String::from("<clickhouse>\n");
     if let Some(host) = listen_host {
         xml.push_str(&format!(
@@ -83,8 +100,64 @@ pub fn render(log_level: &str, tls: Option<&TlsFiles>, listen_host: Option<&str>
             key = escape(&tls.key.to_string_lossy()),
         ));
     }
+    if let Some(replication) = replication {
+        xml.push_str(&render_replication(replication));
+    }
     xml.push_str("</clickhouse>\n");
     xml
+}
+
+fn render_replication(replication: &ReplicationConfig) -> String {
+    let mut xml = String::from("    <zookeeper>\n");
+    for (host, port) in &replication.keeper_hosts {
+        xml.push_str(&format!(
+            "        <node><host>{}</host><port>{port}</port></node>\n",
+            escape(host)
+        ));
+    }
+    xml.push_str("    </zookeeper>\n");
+    xml.push_str(&format!(
+        "    <macros>\n\
+         \x20       <shard>1</shard>\n\
+         \x20       <replica>{}</replica>\n\
+         \x20   </macros>\n\
+         \x20   <interserver_http_host>{}</interserver_http_host>\n",
+        escape(&replication.replica),
+        escape(&replication.interserver_host)
+    ));
+    if let Some(password) = &replication.interserver_password {
+        xml.push_str(&format!(
+            "    <interserver_http_credentials>\n\
+             \x20       <user>{CLUSTER_USER}</user>\n\
+             \x20       <password>{}</password>\n\
+             \x20   </interserver_http_credentials>\n",
+            escape(password)
+        ));
+    }
+    xml
+}
+
+/// The profile the configured user gets with replication on. It is a profile
+/// of its own, not a setting in `default`: the server recreates a replicated
+/// database's tables on a new replica under the default profile, and with the
+/// restriction there one existing `Log` table would stop that replica from
+/// ever getting the others.
+pub fn render_replication_profile(user: &str) -> String {
+    format!(
+        "<clickhouse>\n\
+         \x20   <profiles>\n\
+         \x20       <{PROFILE}>\n\
+         \x20           <profile>default</profile>\n\
+         \x20           <database_replicated_allow_only_replicated_engine>1</database_replicated_allow_only_replicated_engine>\n\
+         \x20       </{PROFILE}>\n\
+         \x20   </profiles>\n\
+         \x20   <users>\n\
+         \x20       <{user}>\n\
+         \x20           <profile>{PROFILE}</profile>\n\
+         \x20       </{user}>\n\
+         \x20   </users>\n\
+         </clickhouse>\n"
+    )
 }
 
 pub fn render_client(tls: &TlsFiles) -> String {
@@ -101,8 +174,19 @@ pub fn render_client(tls: &TlsFiles) -> String {
 }
 
 pub fn write(config: &Config, tls: Option<&TlsFiles>) -> Result<()> {
-    let xml = render(&config.log_level, tls, single_listen_host());
+    let xml = render(
+        &config.log_level,
+        tls,
+        single_listen_host(),
+        config.replication.as_ref(),
+    );
     write_to(&config.config_d, &xml)?;
+    if let Some(replication) = &config.replication {
+        // The user name becomes an XML element: only a plain one is written.
+        if crate::replication::is_plain_name(&replication.user) {
+            write_to(Path::new(USERS_D), &render_replication_profile(&replication.user))?;
+        }
+    }
     if let Some(tls) = tls {
         write_to(Path::new(CLIENT_CONFIG_D), &render_client(tls))?;
     }
@@ -113,7 +197,12 @@ fn write_to(config_d: &Path, xml: &str) -> Result<()> {
     std::fs::create_dir_all(config_d)
         .with_context(|| format!("failed to create {}", config_d.display()))?;
     let path = config_d.join(DROP_IN_NAME);
-    std::fs::write(&path, xml).with_context(|| format!("failed to write {}", path.display()))
+    std::fs::write(&path, xml).with_context(|| format!("failed to write {}", path.display()))?;
+    // The drop-in can carry the cluster's credentials: the server user reads
+    // it, nobody else does.
+    crate::tls::hand_to_server_user(config_d, &[&path])?;
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o640))
+        .with_context(|| format!("failed to restrict {}", path.display()))
 }
 
 fn escape(value: &str) -> String {
@@ -130,7 +219,7 @@ mod tests {
 
     #[test]
     fn without_tls_only_the_logger_is_configured() {
-        let xml = render("information", None, None);
+        let xml = render("information", None, None, None);
         assert!(xml.contains("<level>information</level>"));
         assert!(xml.contains("<console>1</console>"));
         assert!(xml.contains("<log remove=\"remove\"/>"));
@@ -142,7 +231,7 @@ mod tests {
 
     #[test]
     fn a_single_listen_host_replaces_both_of_upstream() {
-        let xml = render("information", None, Some("::"));
+        let xml = render("information", None, Some("::"), None);
         assert!(xml.contains("<listen_host remove=\"remove\"/>\n    <listen_host>::</listen_host>"));
     }
 
@@ -163,11 +252,41 @@ mod tests {
             cert: PathBuf::from("/data/railway-tls/server.crt"),
             key: PathBuf::from("/data/railway-tls/server.key"),
         };
-        let xml = render("debug", Some(&files), None);
+        let xml = render("debug", Some(&files), None, None);
         assert!(xml.contains("<https_port>8443</https_port>"));
         assert!(xml.contains("<tcp_port_secure>9440</tcp_port_secure>"));
         assert!(xml.contains("<certificateFile>/data/railway-tls/server.crt</certificateFile>"));
         assert!(xml.contains("<privateKeyFile>/data/railway-tls/server.key</privateKeyFile>"));
+    }
+
+    #[test]
+    fn replication_declares_keeper_the_replica_and_the_credentials() {
+        let replication = ReplicationConfig {
+            keeper_hosts: vec![("k1.internal".into(), 9181), ("k2.internal".into(), 9181)],
+            replica: "svc-1".into(),
+            interserver_host: "ch-1.internal".into(),
+            interserver_password: Some("a&b".into()),
+            join_only: false,
+            database: Some("railway".into()),
+            max_delay_secs: 60,
+            user: "default".into(),
+            password: "pw".into(),
+        };
+        let xml = render("information", None, None, Some(&replication));
+        assert!(xml.contains("<node><host>k1.internal</host><port>9181</port></node>"));
+        assert!(xml.contains("<node><host>k2.internal</host><port>9181</port></node>"));
+        assert!(xml.contains("<replica>svc-1</replica>"));
+        assert!(xml.contains("<interserver_http_host>ch-1.internal</interserver_http_host>"));
+        assert!(xml.contains("<password>a&amp;b</password>"));
+        // The server's own password never lands in this file.
+        assert!(!xml.contains(">pw<"));
+    }
+
+    #[test]
+    fn the_configured_user_gets_the_restricting_profile() {
+        let xml = render_replication_profile("default");
+        assert!(xml.contains("<railway_replicated>\n            <profile>default</profile>"));
+        assert!(xml.contains("<default>\n            <profile>railway_replicated</profile>"));
     }
 
     #[test]

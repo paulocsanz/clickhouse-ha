@@ -214,7 +214,7 @@ fn openssl(args: &[&str]) -> Result<()> {
 
 /// The server runs as `clickhouse`, the wrapper as root: the server must be
 /// able to read its key. Skipped where the user does not exist (unit tests).
-fn hand_to_server_user(dir: &Path, files: &[&PathBuf]) -> Result<()> {
+pub fn hand_to_server_user(dir: &Path, files: &[&PathBuf]) -> Result<()> {
     let Some(user) = nix::unistd::User::from_name(SERVER_USER).ok().flatten() else {
         return Ok(());
     };

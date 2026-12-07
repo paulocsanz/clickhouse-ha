@@ -1,8 +1,8 @@
 # clickhouse-ha
 
 The official `clickhouse/clickhouse-server` image with a small Rust wrapper in front of it, following the contract
-the `mongo-ha`, `redis-ha` and `mysql-ha` images share. Standalone mode only for now; replication, Keeper and the
-HAProxy edge come next.
+the `mongo-ha`, `redis-ha` and `mysql-ha` images share. One image, three modes (`CLICKHOUSE_MODE`): the server,
+standalone or as a replica; a ClickHouse Keeper node; and the HAProxy edge of a cluster.
 
 ## What the wrapper changes
 
@@ -33,6 +33,7 @@ Running another program (`docker run <image> clickhouse-client ...`, `bash`) byp
 | `SSL_CERT_DAYS` | `820` | Validity of the server certificate |
 | `CLICKHOUSE_SHUTDOWN_TIMEOUT` | `60` | Seconds the server gets after SIGTERM before it is killed |
 | `HEALTH_PORT` | `8080` | |
+| `CLICKHOUSE_TLS_EXTRA_HOSTNAMES` | none | More names for the certificate, comma-separated (the edge's) |
 
 ## TLS
 
@@ -56,6 +57,36 @@ The CA is not in any public trust store: pass `ca.crt` to the client, or accept 
 - `GET /role`: 200 `{"role":"primary"}` when healthy. ClickHouse has no single primary, so every healthy member
   answers 200 and there is no switchover route.
 
+## Cluster
+
+`template/clickhouse-ha.json` is the overlay: the standalone service becomes the first replica, and it adds more
+replicas, three Keeper nodes and the edge. All of them run this image.
+
+| Service | Variables | |
+|---|---|---|
+| Replica | `CLICKHOUSE_REPLICATION_ENABLED=true`, `CLICKHOUSE_KEEPER_HOSTS` (`host:9181,...`), `CLICKHOUSE_INTERSERVER_PASSWORD` | Every replica holds all the data and takes reads and writes. One shard |
+| Added replica | the same, plus `CLICKHOUSE_REPLICA_JOIN_ONLY=true` | Joins the databases the first replica registered; never registers one itself |
+| Keeper | `CLICKHOUSE_MODE=keeper`, `KEEPER_RAFT_HOSTS` (the same hostnames in the same order on every node) | Client port 9181, Raft 9234, `/health` on 8080. A node's Raft id is its position in the list |
+| Edge | `CLICKHOUSE_MODE=edge`, `CLICKHOUSE_NODES` (replica hostnames) | 8123, 9000, 8443 and 9440 passed through to the first healthy replica; stats on 8404 |
+
+What turning replication on does to a server that has data, with no query from you:
+
+- Every database of yours becomes a `Replicated` database (path `/clickhouse/databases/<name>` in Keeper), `default`
+  included: a table created on one replica exists on all of them.
+- Every `MergeTree`-family table becomes its `Replicated` form, in place, at the first start with replication on.
+  The rows stay where they are; a new replica fetches them.
+- Tables of other engines (`Log`, `Join`, ...) cannot replicate: each replica has the table, only the first one
+  has the rows.
+- `CREATE TABLE ... ENGINE = MergeTree` in a replicated database is refused for `CLICKHOUSE_USER`, because the table
+  would hold different rows on each replica. Use `ReplicatedMergeTree`, with no arguments.
+- A database created later with plain `CREATE DATABASE` is not replicated: it lives on the replica it was created
+  on. Create it as `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other
+  replicas pick it up within seconds.
+
+A replica reports unhealthy while it is joining or more than `CLICKHOUSE_MAX_REPLICA_DELAY` seconds (default 60)
+behind, so the edge does not send it clients. The edge keeps every client on one replica and moves to the next
+when that one fails: replication is asynchronous, and a client spread across replicas could miss its own write.
+
 ## Build and test
 
 ```bash
@@ -66,12 +97,22 @@ docker build -f clickhouse-wrapper/Dockerfile -t clickhouse-ha:local .
 test/e2e.sh
 ```
 
+```bash
+test/e2e-ha.sh
+```
+
 `CLICKHOUSE_VERSION` (build argument, default `26.8`) picks the upstream tag. The e2e builds the image and runs
-every scenario against real containers; it removes what it creates.
+every scenario against real containers; it removes what it creates. `e2e-ha.sh` does the same for a cluster: Keeper,
+a standalone server with data turned into a replica, more replicas, the edge, and a node of each kind dying.
 
 ## Not done yet
 
-- Replication, ClickHouse Keeper and the HAProxy edge (HA mode).
+- Going back from a cluster to a standalone server. The tables stay `Replicated` and need Keeper.
+- Authentication on Keeper. Anything on the private network of the environment can reach port 9181.
+- One certificate authority for the cluster. Each replica has its own, so a client that verifies TLS through the
+  edge has to trust all of them.
+- Changing the number of Keeper nodes.
+- Recovery when every Keeper volume is lost.
 - Backup to a bucket.
 - Live password rotation (`POST /credentials/rotate`).
 - Retention for the `system.*_log` tables. Upstream keeps most of them forever; their growth on a small volume has

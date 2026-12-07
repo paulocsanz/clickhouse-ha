@@ -11,6 +11,7 @@
 //! `clickhouse-server` (the entrypoint replaces itself with the server only
 //! for the final start).
 
+use crate::replication::ReplicationState;
 use anyhow::{Context, Result};
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
 use std::net::SocketAddr;
@@ -24,10 +25,16 @@ pub struct AppState {
     /// Pid of the wrapper's child; 0 until it is spawned.
     pub child_pid: AtomicI32,
     client: reqwest::Client,
+    /// `Some` on a replica: it is healthy only once it has joined the
+    /// cluster and is not behind (replication.rs).
+    replication: Option<Arc<ReplicationState>>,
+    /// A Keeper node: healthy when Keeper says it is part of an ensemble
+    /// with a leader.
+    keeper: bool,
 }
 
 impl AppState {
-    pub fn new(http_port: u16) -> Self {
+    pub fn new(http_port: u16, replication: Option<Arc<ReplicationState>>) -> Self {
         Self {
             http_port,
             child_pid: AtomicI32::new(0),
@@ -35,10 +42,27 @@ impl AppState {
                 .timeout(Duration::from_secs(2))
                 .build()
                 .expect("a plain HTTP client always builds"),
+            replication,
+            keeper: false,
         }
     }
 
+    pub fn keeper() -> Self {
+        Self { keeper: true, ..Self::new(0, None) }
+    }
+
     async fn ready(&self) -> std::result::Result<(), &'static str> {
+        if self.keeper {
+            return crate::keeper::probe().await;
+        }
+        self.server_ready().await?;
+        match &self.replication {
+            Some(replication) => replication.ready(),
+            None => Ok(()),
+        }
+    }
+
+    async fn server_ready(&self) -> std::result::Result<(), &'static str> {
         let pid = self.child_pid.load(Ordering::Relaxed);
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         if pid == 0 || !is_final_server(&cmdline) {
@@ -131,7 +155,7 @@ mod tests {
 
     #[tokio::test]
     async fn before_the_server_is_spawned_both_probes_answer_503() {
-        let state = Arc::new(AppState::new(1));
+        let state = Arc::new(AppState::new(1, None));
         let (status, body) = get_status(state.clone(), "/health").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, "clickhouse initializing");

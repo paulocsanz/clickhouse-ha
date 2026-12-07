@@ -30,6 +30,13 @@ USER root
 # one of them stops doing so rather than at a customer's first boot.
 RUN openssl version && wget --version >/dev/null
 
+# The edge mode (CLICKHOUSE_MODE=edge) runs HAProxy from this same image, so
+# the replicas, the Keeper nodes and the edge of one cluster share one tag.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends haproxy \
+    && rm -rf /var/lib/apt/lists/* \
+    && haproxy -v
+
 COPY --from=rust-binaries --chmod=755 /clickhouse-wrapper /usr/local/bin/clickhouse-wrapper
 
 # Runs as root, as upstream does: its entrypoint chowns the (runtime-mounted)
@@ -42,10 +49,12 @@ VOLUME ["/var/lib/clickhouse"]
 # 8123 = HTTP, 9000 = native protocol
 # 8443 = HTTPS, 9440 = native protocol over TLS
 # 8080 = wrapper health server (/health, /role)
-EXPOSE 8123 9000 8443 9440 8080
+# 9009 = replica-to-replica fetches, 9181 and 9234 = Keeper client and Raft
+# 8404 = HAProxy stats (edge mode)
+EXPOSE 8123 9000 8443 9440 8080 9009 9181 9234 8404
 
 HEALTHCHECK --interval=5s --timeout=3s --start-period=60s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:8080/health || exit 1
+    CMD wget -qO- http://127.0.0.1:8080/health || wget -qO- http://127.0.0.1:8404/stats || exit 1
 
 # With no arguments, or with server flags (`--...`), the wrapper starts the
 # server through the upstream entrypoint. Anything else (`clickhouse-client`,

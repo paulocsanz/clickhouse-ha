@@ -17,16 +17,35 @@ use tracing::{error, info, warn};
 
 pub const UPSTREAM_ENTRYPOINT: &str = "/entrypoint.sh";
 
-/// Spawn `/entrypoint.sh [args...]`. stderr is piped so the server's console
-/// log can be relayed in the platform's shape (logs.rs); stdout is inherited.
-pub fn spawn_server(args: &[String]) -> Result<Child> {
+/// Spawn `/entrypoint.sh [args...]`. With replication on, the entrypoint must
+/// not create `CLICKHOUSE_DB`: it would be a plain database, and the wrapper
+/// creates it replicated (replication.rs).
+pub fn spawn_server(args: &[String], replicated: bool) -> Result<Child> {
     info!(?args, "starting the upstream entrypoint");
-    let mut child = Command::new(UPSTREAM_ENTRYPOINT)
-        .args(args)
+    let mut command = Command::new(UPSTREAM_ENTRYPOINT);
+    command.args(args);
+    if replicated {
+        command.env_remove("CLICKHOUSE_DB");
+    }
+    spawn(command)
+}
+
+/// Spawn another program the wrapper supervises (Keeper, HAProxy).
+pub fn spawn_program(program: &str, args: &[String]) -> Result<Child> {
+    info!(program, ?args, "starting");
+    let mut command = Command::new(program);
+    command.args(args);
+    spawn(command)
+}
+
+/// stderr is piped so a ClickHouse console log can be relayed in the
+/// platform's shape (logs.rs); stdout is inherited.
+fn spawn(mut command: Command) -> Result<Child> {
+    let mut child = command
         .stderr(Stdio::piped())
         .kill_on_drop(false)
         .spawn()
-        .context("failed to spawn the upstream entrypoint")?;
+        .context("failed to spawn the process")?;
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(logs::relay(stderr));
     }
@@ -44,11 +63,11 @@ pub async fn supervise(mut child: Child, shutdown_timeout: Duration) -> Result<(
         status = child.wait() => {
             let code = match status {
                 Ok(s) => {
-                    error!(code = s.code(), "clickhouse exited unexpectedly");
+                    error!(code = s.code(), "the process exited unexpectedly");
                     s.code().unwrap_or(1)
                 }
                 Err(e) => {
-                    error!(error = %format!("{e:#}"), "clickhouse wait error");
+                    error!(error = %format!("{e:#}"), "wait error");
                     1
                 }
             };
@@ -66,7 +85,7 @@ pub async fn supervise(mut child: Child, shutdown_timeout: Duration) -> Result<(
         tokio::select! {
             _ = child.wait() => {}
             _ = tokio::time::sleep(shutdown_timeout) => {
-                warn!("clickhouse did not exit in time, killing it");
+                warn!("the process did not exit in time, killing it");
                 let _ = child.kill().await;
             }
         }

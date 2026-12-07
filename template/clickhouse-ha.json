@@ -1,0 +1,386 @@
+{
+  "services": {
+    "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a01": {
+      "icon": "https://devicons.railway.app/i/clickhouse.svg",
+      "name": "ClickHouse-1",
+      "deploy": {
+        "requiredMountPath": "/var/lib/clickhouse",
+        "restartPolicyType": "ALWAYS"
+      },
+      "source": {
+        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+      },
+      "variables": {
+        "CLICKHOUSE_USER": {
+          "defaultValue": "default",
+          "preserveExisting": true
+        },
+        "CLICKHOUSE_PASSWORD": {
+          "defaultValue": "${{ secret(32, \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\") }}",
+          "preserveExisting": true
+        },
+        "CLICKHOUSE_DB": {
+          "defaultValue": "railway",
+          "preserveExisting": true
+        },
+        "CLICKHOUSE_HOST": {
+          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}",
+          "preserveExisting": true
+        },
+        "CLICKHOUSE_PORT": {
+          "defaultValue": "8123",
+          "preserveExisting": true
+        },
+        "CLICKHOUSE_NATIVE_PORT": {
+          "defaultValue": "9000",
+          "preserveExisting": true
+        },
+        "CLICKHOUSE_URL": {
+          "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}",
+          "preserveExisting": true
+        },
+        "CLICKHOUSE_NATIVE_URL": {
+          "defaultValue": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}",
+          "preserveExisting": true
+        },
+        "SSL_CERT_DAYS": {
+          "defaultValue": "820",
+          "preserveExisting": true
+        },
+        "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": {
+          "defaultValue": "60",
+          "preserveExisting": true
+        },
+        "CLICKHOUSE_REPLICATION_ENABLED": {
+          "defaultValue": "true"
+        },
+        "CLICKHOUSE_KEEPER_HOSTS": {
+          "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}}:9181,${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}}:9181,${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}:9181"
+        },
+        "CLICKHOUSE_INTERSERVER_PASSWORD": {
+          "defaultValue": "${{secret(32)}}"
+        },
+        "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
+          "defaultValue": "${{ClickHouse HA.RAILWAY_PRIVATE_DOMAIN}}"
+        }
+      },
+      "volumeMounts": {
+        "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a01": {
+          "mountPath": "/var/lib/clickhouse"
+        }
+      },
+      "replicaConfig": {
+        "scalable": true,
+        "minReplicas": 1,
+        "maxReplicas": 5
+      },
+      "clusterDisplay": {
+        "badge": "Replica",
+        "badgeVariant": "primary"
+      },
+      "clusterRole": "root",
+      "haActiveVariable": "CLICKHOUSE_REPLICATION_ENABLED",
+      "clusterWiring": {
+        "coordinatorPort": 9181,
+        "coordinatorHostsVariable": "CLICKHOUSE_KEEPER_HOSTS",
+        "dataNodesVariable": "CLICKHOUSE_NODES",
+        "dataNodesEntryFormat": "{host}",
+        "dataNodeHealthCheck": {
+          "path": "/health",
+          "port": 8080
+        },
+        "internalNodeHealthCheck": {
+          "path": "/health",
+          "port": 8080
+        },
+        "edgeHealthCheck": {
+          "path": "/stats",
+          "port": 8404
+        }
+      },
+      "haConversionConfig": {
+        "description": "This will convert your ClickHouse server to a cluster: replicas that each hold all the data, ClickHouse Keeper for coordination and HAProxy in front.",
+        "replica": {
+          "label": "ClickHouse Replicas",
+          "nodeLabel": "ClickHouse",
+          "description": "Added to the existing server. Every replica takes reads and writes",
+          "options": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "defaultValue": 1
+        },
+        "internal": {
+          "label": "Coordinator Nodes",
+          "nodeLabel": "Keeper",
+          "options": [
+            3
+          ],
+          "defaultValue": 3
+        },
+        "edge": {
+          "label": "Reverse Proxies",
+          "nodeLabel": "HAProxy",
+          "description": "HAProxy instances routing to a healthy replica",
+          "options": [
+            1,
+            2
+          ],
+          "defaultValue": 2
+        },
+        "supportedImageMajorVersions": [
+          26
+        ],
+        "pinToMinorVersion": true
+      }
+    },
+    "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a02": {
+      "icon": "https://devicons.railway.app/i/clickhouse.svg",
+      "name": "ClickHouse-2",
+      "deploy": {
+        "requiredMountPath": "/var/lib/clickhouse",
+        "restartPolicyType": "ALWAYS"
+      },
+      "source": {
+        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+      },
+      "variables": {
+        "CLICKHOUSE_USER": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_USER}}"
+        },
+        "CLICKHOUSE_PASSWORD": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PASSWORD}}"
+        },
+        "CLICKHOUSE_DB": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_DB}}"
+        },
+        "CLICKHOUSE_PORT": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PORT}}"
+        },
+        "CLICKHOUSE_NATIVE_PORT": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_NATIVE_PORT}}"
+        },
+        "SSL_CERT_DAYS": {
+          "defaultValue": "${{ClickHouse-1.SSL_CERT_DAYS}}"
+        },
+        "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": {
+          "defaultValue": "${{ClickHouse-1.RAILWAY_DEPLOYMENT_DRAINING_SECONDS}}"
+        },
+        "CLICKHOUSE_REPLICATION_ENABLED": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_REPLICATION_ENABLED}}"
+        },
+        "CLICKHOUSE_KEEPER_HOSTS": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_KEEPER_HOSTS}}"
+        },
+        "CLICKHOUSE_INTERSERVER_PASSWORD": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_INTERSERVER_PASSWORD}}"
+        },
+        "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_TLS_EXTRA_HOSTNAMES}}"
+        },
+        "CLICKHOUSE_HOST": {
+          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}"
+        },
+        "CLICKHOUSE_URL": {
+          "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}"
+        },
+        "CLICKHOUSE_NATIVE_URL": {
+          "defaultValue": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}"
+        },
+        "CLICKHOUSE_REPLICA_JOIN_ONLY": {
+          "defaultValue": "true"
+        }
+      },
+      "volumeMounts": {
+        "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a02": {
+          "mountPath": "/var/lib/clickhouse"
+        }
+      },
+      "replicaConfig": {
+        "scalable": true,
+        "minReplicas": 1,
+        "maxReplicas": 5
+      },
+      "clusterDisplay": {
+        "badge": "Replica",
+        "badgeVariant": "secondary"
+      },
+      "clusterRole": "replica",
+      "parentServiceId": "ClickHouse-1"
+    },
+    "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9b01": {
+      "icon": "https://devicons.railway.app/i/clickhouse.svg",
+      "name": "Keeper-1",
+      "deploy": {
+        "requiredMountPath": "/var/lib/clickhouse",
+        "restartPolicyType": "ALWAYS"
+      },
+      "source": {
+        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+      },
+      "variables": {
+        "CLICKHOUSE_MODE": {
+          "defaultValue": "keeper"
+        },
+        "KEEPER_RAFT_HOSTS": {
+          "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}"
+        }
+      },
+      "volumeMounts": {
+        "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9b01": {
+          "mountPath": "/var/lib/clickhouse"
+        }
+      },
+      "clusterRole": "internal",
+      "parentServiceId": "ClickHouse-1",
+      "replicaConfig": {
+        "scalable": false
+      },
+      "clusterDisplay": {
+        "badge": "Keeper",
+        "badgeVariant": "muted"
+      }
+    },
+    "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9b02": {
+      "icon": "https://devicons.railway.app/i/clickhouse.svg",
+      "name": "Keeper-2",
+      "deploy": {
+        "requiredMountPath": "/var/lib/clickhouse",
+        "restartPolicyType": "ALWAYS"
+      },
+      "source": {
+        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+      },
+      "variables": {
+        "CLICKHOUSE_MODE": {
+          "defaultValue": "keeper"
+        },
+        "KEEPER_RAFT_HOSTS": {
+          "defaultValue": "${{Keeper-1.KEEPER_RAFT_HOSTS}}"
+        }
+      },
+      "volumeMounts": {
+        "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9b02": {
+          "mountPath": "/var/lib/clickhouse"
+        }
+      },
+      "clusterRole": "internal",
+      "parentServiceId": "ClickHouse-1",
+      "replicaConfig": {
+        "scalable": false
+      },
+      "clusterDisplay": {
+        "badge": "Keeper",
+        "badgeVariant": "muted"
+      }
+    },
+    "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9b03": {
+      "icon": "https://devicons.railway.app/i/clickhouse.svg",
+      "name": "Keeper-3",
+      "deploy": {
+        "requiredMountPath": "/var/lib/clickhouse",
+        "restartPolicyType": "ALWAYS"
+      },
+      "source": {
+        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+      },
+      "variables": {
+        "CLICKHOUSE_MODE": {
+          "defaultValue": "keeper"
+        },
+        "KEEPER_RAFT_HOSTS": {
+          "defaultValue": "${{Keeper-1.KEEPER_RAFT_HOSTS}}"
+        }
+      },
+      "volumeMounts": {
+        "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9b03": {
+          "mountPath": "/var/lib/clickhouse"
+        }
+      },
+      "clusterRole": "internal",
+      "parentServiceId": "ClickHouse-1",
+      "replicaConfig": {
+        "scalable": false
+      },
+      "clusterDisplay": {
+        "badge": "Keeper",
+        "badgeVariant": "muted"
+      }
+    },
+    "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9c01": {
+      "icon": "https://cms.railway.com/media/haproxy-icon.svg",
+      "name": "ClickHouse HA",
+      "deploy": {
+        "numReplicas": 2,
+        "restartPolicyType": "ALWAYS"
+      },
+      "source": {
+        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+      },
+      "variables": {
+        "CLICKHOUSE_MODE": {
+          "defaultValue": "edge"
+        },
+        "CLICKHOUSE_NODES": {
+          "defaultValue": "${{ClickHouse-1.RAILWAY_PRIVATE_DOMAIN}},${{ClickHouse-2.RAILWAY_PRIVATE_DOMAIN}}"
+        },
+        "HEALTH_CHECK_PORT": {
+          "defaultValue": "8080"
+        },
+        "HAPROXY_MAX_CONN": {
+          "defaultValue": "10000"
+        },
+        "HAPROXY_TIMEOUT_CONNECT": {
+          "defaultValue": "10s"
+        },
+        "HAPROXY_TIMEOUT_CLIENT": {
+          "defaultValue": "30m"
+        },
+        "HAPROXY_TIMEOUT_SERVER": {
+          "defaultValue": "30m"
+        },
+        "HAPROXY_TIMEOUT_CHECK": {
+          "defaultValue": "3s"
+        },
+        "HAPROXY_CHECK_INTERVAL": {
+          "defaultValue": "3s"
+        },
+        "CLICKHOUSE_USER": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_USER}}"
+        },
+        "CLICKHOUSE_PASSWORD": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PASSWORD}}"
+        },
+        "CLICKHOUSE_DB": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_DB}}"
+        },
+        "CLICKHOUSE_HOST": {
+          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}"
+        },
+        "CLICKHOUSE_PORT": {
+          "defaultValue": "8123"
+        },
+        "CLICKHOUSE_NATIVE_PORT": {
+          "defaultValue": "9000"
+        },
+        "CLICKHOUSE_URL": {
+          "defaultValue": "http://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{ClickHouse-1.CLICKHOUSE_DB}}"
+        },
+        "CLICKHOUSE_NATIVE_URL": {
+          "defaultValue": "clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{ClickHouse-1.CLICKHOUSE_DB}}"
+        }
+      },
+      "clusterRole": "edge",
+      "parentServiceId": "ClickHouse-1",
+      "replicaConfig": {
+        "scalable": false
+      },
+      "clusterDisplay": {
+        "badge": "HAProxy",
+        "badgeVariant": "secondary"
+      }
+    }
+  }
+}

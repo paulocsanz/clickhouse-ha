@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Writes template/clickhouse-ha.json, the overlay that turns the standalone
+ClickHouse service into a cluster: the service itself as the first replica,
+more replicas, three Keeper nodes and the HAProxy edge.
+
+The slot ids are fixed so the file is stable across runs.
+"""
+import json
+import pathlib
+
+IMAGE = "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+ICON = "https://devicons.railway.app/i/clickhouse.svg"
+MOUNT = "/var/lib/clickhouse"
+ROOT = "ClickHouse-1"
+ROOT_ID = "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a01"
+REPLICA_ID = "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a02"
+KEEPER_IDS = [f"0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9b0{n}" for n in (1, 2, 3)]
+EDGE_ID = "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9c01"
+EDGE = "ClickHouse HA"
+
+
+def var(value, **extra):
+    return {"defaultValue": value, **extra}
+
+
+def root_ref(name):
+    return "${{" + ROOT + "." + name + "}}"
+
+
+def domain(service):
+    return "${{" + service + ".RAILWAY_PRIVATE_DOMAIN}}"
+
+
+keepers = [f"Keeper-{n}" for n in (1, 2, 3)]
+
+# What the standalone template already set: kept as the service has it.
+kept = {
+    "CLICKHOUSE_USER": "default",
+    "CLICKHOUSE_PASSWORD": '${{ secret(32, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") }}',
+    "CLICKHOUSE_DB": "railway",
+    "CLICKHOUSE_HOST": "${{RAILWAY_PRIVATE_DOMAIN}}",
+    "CLICKHOUSE_PORT": "8123",
+    "CLICKHOUSE_NATIVE_PORT": "9000",
+    "CLICKHOUSE_URL": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}",
+    "CLICKHOUSE_NATIVE_URL": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}",
+    "SSL_CERT_DAYS": "820",
+    "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": "60",
+}
+# What the cluster adds on the first replica; the others point at these.
+cluster = {
+    "CLICKHOUSE_REPLICATION_ENABLED": "true",
+    "CLICKHOUSE_KEEPER_HOSTS": ",".join(f"{domain(k)}:9181" for k in keepers),
+    "CLICKHOUSE_INTERSERVER_PASSWORD": "${{secret(32)}}",
+    "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": domain(EDGE),
+}
+
+root_variables = {name: var(value, preserveExisting=True) for name, value in kept.items()}
+root_variables.update({name: var(value) for name, value in cluster.items()})
+
+replica_variables = {
+    name: var(root_ref(name))
+    for name in [
+        "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD", "CLICKHOUSE_DB", "CLICKHOUSE_PORT",
+        "CLICKHOUSE_NATIVE_PORT", "SSL_CERT_DAYS", "RAILWAY_DEPLOYMENT_DRAINING_SECONDS",
+        *cluster,
+    ]
+}
+replica_variables.update({
+    "CLICKHOUSE_HOST": var("${{RAILWAY_PRIVATE_DOMAIN}}"),
+    "CLICKHOUSE_URL": var(kept["CLICKHOUSE_URL"]),
+    "CLICKHOUSE_NATIVE_URL": var(kept["CLICKHOUSE_NATIVE_URL"]),
+    # Only the first replica registers databases in Keeper; the others join them.
+    "CLICKHOUSE_REPLICA_JOIN_ONLY": var("true"),
+})
+
+
+def data_node(slot_id, name, variables, badge_variant, **extra):
+    return {
+        "icon": ICON,
+        "name": name,
+        "deploy": {"requiredMountPath": MOUNT, "restartPolicyType": "ALWAYS"},
+        "source": {"image": IMAGE},
+        "variables": variables,
+        "volumeMounts": {slot_id: {"mountPath": MOUNT}},
+        "replicaConfig": {"scalable": True, "minReplicas": 1, "maxReplicas": 5},
+        "clusterDisplay": {"badge": "Replica", "badgeVariant": badge_variant},
+        **extra,
+    }
+
+
+services = {
+    ROOT_ID: data_node(
+        ROOT_ID, ROOT, root_variables, "primary",
+        clusterRole="root",
+        haActiveVariable="CLICKHOUSE_REPLICATION_ENABLED",
+        clusterWiring={
+            "coordinatorPort": 9181,
+            "coordinatorHostsVariable": "CLICKHOUSE_KEEPER_HOSTS",
+            "dataNodesVariable": "CLICKHOUSE_NODES",
+            "dataNodesEntryFormat": "{host}",
+            "dataNodeHealthCheck": {"path": "/health", "port": 8080},
+            "internalNodeHealthCheck": {"path": "/health", "port": 8080},
+            "edgeHealthCheck": {"path": "/stats", "port": 8404},
+        },
+        haConversionConfig={
+            "description": "This will convert your ClickHouse server to a cluster: replicas that each hold all the data, ClickHouse Keeper for coordination and HAProxy in front.",
+            "replica": {
+                "label": "ClickHouse Replicas",
+                "nodeLabel": "ClickHouse",
+                "description": "Added to the existing server. Every replica takes reads and writes",
+                "options": [1, 2, 3, 4],
+                "defaultValue": 1,
+            },
+            "internal": {
+                "label": "Coordinator Nodes",
+                "nodeLabel": "Keeper",
+                "options": [3],
+                "defaultValue": 3,
+            },
+            "edge": {
+                "label": "Reverse Proxies",
+                "nodeLabel": "HAProxy",
+                "description": "HAProxy instances routing to a healthy replica",
+                "options": [1, 2],
+                "defaultValue": 2,
+            },
+            "supportedImageMajorVersions": [26],
+            "pinToMinorVersion": True,
+        },
+    ),
+    REPLICA_ID: data_node(
+        REPLICA_ID, "ClickHouse-2", replica_variables, "secondary",
+        clusterRole="replica", parentServiceId=ROOT,
+    ),
+}
+
+for slot_id, name in zip(KEEPER_IDS, keepers):
+    services[slot_id] = {
+        "icon": ICON,
+        "name": name,
+        "deploy": {"requiredMountPath": MOUNT, "restartPolicyType": "ALWAYS"},
+        "source": {"image": IMAGE},
+        "variables": {
+            "CLICKHOUSE_MODE": var("keeper"),
+            # The same list, in the same order, on every node: a node's Raft id
+            # is its position in it.
+            "KEEPER_RAFT_HOSTS": var(
+                ",".join(domain(k) for k in keepers) if name == keepers[0]
+                else "${{" + keepers[0] + ".KEEPER_RAFT_HOSTS}}"
+            ),
+        },
+        "volumeMounts": {slot_id: {"mountPath": MOUNT}},
+        "clusterRole": "internal",
+        "parentServiceId": ROOT,
+        "replicaConfig": {"scalable": False},
+        "clusterDisplay": {"badge": "Keeper", "badgeVariant": "muted"},
+    }
+
+services[EDGE_ID] = {
+    "icon": "https://cms.railway.com/media/haproxy-icon.svg",
+    "name": EDGE,
+    "deploy": {"numReplicas": 2, "restartPolicyType": "ALWAYS"},
+    "source": {"image": IMAGE},
+    "variables": {
+        "CLICKHOUSE_MODE": var("edge"),
+        "CLICKHOUSE_NODES": var(",".join(domain(n) for n in (ROOT, "ClickHouse-2"))),
+        "HEALTH_CHECK_PORT": var("8080"),
+        "HAPROXY_MAX_CONN": var("10000"),
+        "HAPROXY_TIMEOUT_CONNECT": var("10s"),
+        "HAPROXY_TIMEOUT_CLIENT": var("30m"),
+        "HAPROXY_TIMEOUT_SERVER": var("30m"),
+        "HAPROXY_TIMEOUT_CHECK": var("3s"),
+        "HAPROXY_CHECK_INTERVAL": var("3s"),
+        "CLICKHOUSE_USER": var(root_ref("CLICKHOUSE_USER")),
+        "CLICKHOUSE_PASSWORD": var(root_ref("CLICKHOUSE_PASSWORD")),
+        "CLICKHOUSE_DB": var(root_ref("CLICKHOUSE_DB")),
+        "CLICKHOUSE_HOST": var("${{RAILWAY_PRIVATE_DOMAIN}}"),
+        "CLICKHOUSE_PORT": var("8123"),
+        "CLICKHOUSE_NATIVE_PORT": var("9000"),
+        "CLICKHOUSE_URL": var(
+            "http://" + root_ref("CLICKHOUSE_USER") + ":" + root_ref("CLICKHOUSE_PASSWORD")
+            + "@${{RAILWAY_PRIVATE_DOMAIN}}:8123/" + root_ref("CLICKHOUSE_DB")
+        ),
+        "CLICKHOUSE_NATIVE_URL": var(
+            "clickhouse://" + root_ref("CLICKHOUSE_USER") + ":" + root_ref("CLICKHOUSE_PASSWORD")
+            + "@${{RAILWAY_PRIVATE_DOMAIN}}:9000/" + root_ref("CLICKHOUSE_DB")
+        ),
+    },
+    "clusterRole": "edge",
+    "parentServiceId": ROOT,
+    "replicaConfig": {"scalable": False},
+    "clusterDisplay": {"badge": "HAProxy", "badgeVariant": "secondary"},
+}
+
+out = pathlib.Path(__file__).with_name("clickhouse-ha.json")
+out.write_text(json.dumps({"services": services}, indent=2) + "\n")
+print(f"wrote {out} with {len(services)} services")

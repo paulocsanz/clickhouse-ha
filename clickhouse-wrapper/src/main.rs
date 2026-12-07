@@ -1,26 +1,35 @@
 //! Entrypoint of the ClickHouse container.
 //!
-//! Boot sequence:
+//! `CLICKHOUSE_MODE` picks what the container is: the server (default), a
+//! Keeper node (keeper.rs) or the HAProxy edge (edge.rs).
+//!
+//! Boot sequence of the server:
 //!   1. Anything that is not a server start (`clickhouse-client`, a shell)
 //!      goes straight to the upstream entrypoint, untouched.
 //!   2. Read the configuration; refuse to boot without a password.
 //!   3. Make sure the TLS certificate is on the volume (tls.rs).
 //!   4. Write the server drop-in: console JSON logs, TLS listeners
 //!      (server_config.rs).
-//!   5. Start the health server (/health, /role), 503 until the server answers.
-//!   6. Spawn the upstream entrypoint and supervise it.
+//!   5. With replication on, declare the databases on the volume replicated
+//!      (replication.rs) and write the Keeper and replica settings.
+//!   6. Start the health server (/health, /role), 503 until the server answers.
+//!   7. Spawn the upstream entrypoint and supervise it.
 
 mod config;
+mod edge;
 mod health_server;
+mod keeper;
 mod logs;
 mod process_manager;
+mod replication;
 mod server_config;
 mod tls;
 
 use anyhow::Result;
 use common::init_logging;
-use config::Config;
+use config::{Config, Mode};
 use health_server::AppState;
+use replication::{Reconciler, ReplicationState};
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -45,28 +54,70 @@ async fn main() -> Result<()> {
 
     let _guard = init_logging("clickhouse-wrapper");
 
-    let config = match Config::from_env() {
-        Ok(config) => config,
-        Err(e) => {
-            error!(error = %format!("{e:#}"), "refusing to start");
-            std::process::exit(1);
+    let run = async {
+        match config::mode(std::env::var("CLICKHOUSE_MODE").ok().as_deref())? {
+            Mode::Server => run_server(&args).await,
+            Mode::Keeper => run_keeper().await,
+            Mode::Edge => run_edge().await,
         }
     };
+    if let Err(e) = run.await {
+        error!(error = %format!("{e:#}"), "refusing to start");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn run_server(args: &[String]) -> Result<()> {
+    let config = Config::from_env()?;
 
     let tls_files = match &config.tls {
         Some(tls) => Some(tls::ensure(&config.data_dir, tls)?),
         None => None,
     };
+    // Only the node that registers databases converts them: on a join-only
+    // replica a converted database would have nobody to register it.
+    if config.replication.as_ref().is_some_and(|r| !r.join_only) {
+        replication::convert_offline(&config.data_dir)?;
+    }
     server_config::write(&config, tls_files.as_ref())?;
 
-    let state = Arc::new(AppState::new(config.http_port));
+    let replication_state = config
+        .replication
+        .as_ref()
+        .map(|_| Arc::new(ReplicationState::default()));
+    let state = Arc::new(AppState::new(config.http_port, replication_state.clone()));
     tokio::spawn(health_server::run_forever(config.health_port, state.clone()));
+    if let (Some(replication), Some(replication_state)) = (&config.replication, replication_state) {
+        let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state);
+        tokio::spawn(reconciler.run_forever());
+    }
 
-    let child = process_manager::spawn_server(&args)?;
+    let child = process_manager::spawn_server(args, config.replication.is_some())?;
     if let Some(pid) = child.id() {
         state.child_pid.store(pid as i32, Ordering::Relaxed);
     }
     process_manager::supervise(child, Duration::from_secs(config.shutdown_timeout_secs)).await
+}
+
+async fn run_keeper() -> Result<()> {
+    let config = keeper::KeeperConfig::from_env()?;
+    let path = keeper::write(&config, server_config::single_listen_host())?;
+    tokio::spawn(health_server::run_forever(
+        config.health_port,
+        Arc::new(AppState::keeper()),
+    ));
+    let (program, args) = keeper::command(&path);
+    let child = process_manager::spawn_program(&program, &args)?;
+    process_manager::supervise(child, Duration::from_secs(config.shutdown_timeout_secs)).await
+}
+
+async fn run_edge() -> Result<()> {
+    let config = edge::EdgeConfig::from_env()?;
+    edge::write(&config)?;
+    let (program, args) = edge::command();
+    let child = process_manager::spawn_program(&program, &args)?;
+    process_manager::supervise(child, Duration::from_secs(30)).await
 }
 
 #[cfg(test)]

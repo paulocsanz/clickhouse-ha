@@ -1,9 +1,11 @@
 //! Wrapper configuration, read once from the environment at boot.
 //!
-//! The wrapper never needs the ClickHouse password itself: the upstream
-//! entrypoint writes it into `users.d` from `CLICKHOUSE_PASSWORD`, and the
-//! health probe uses `/ping`, which takes no credential. The wrapper only
-//! refuses to boot when no password would be set at all.
+//! A standalone server never needs the ClickHouse password in the wrapper:
+//! the upstream entrypoint writes it into `users.d` from
+//! `CLICKHOUSE_PASSWORD`, and the health probe uses `/ping`, which takes no
+//! credential. The wrapper only refuses to boot when no password would be set
+//! at all. With replication on, the wrapper runs queries of its own
+//! (replication.rs) and reads the user and password for them.
 
 use anyhow::{bail, Result};
 use common::ConfigExt;
@@ -25,6 +27,43 @@ const LOG_LEVELS: &[&str] = &[
 
 pub const DEFAULT_LOG_LEVEL: &str = "information";
 
+/// What this container is: `CLICKHOUSE_MODE`, `server` when unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The ClickHouse server, standalone or a replica.
+    Server,
+    /// A ClickHouse Keeper node (keeper.rs).
+    Keeper,
+    /// HAProxy in front of the replicas (edge.rs).
+    Edge,
+}
+
+pub fn mode(requested: Option<&str>) -> Result<Mode> {
+    match requested.map(|v| v.trim().to_lowercase()).as_deref() {
+        None | Some("") | Some("server") => Ok(Mode::Server),
+        Some("keeper") => Ok(Mode::Keeper),
+        Some("edge") => Ok(Mode::Edge),
+        Some(other) => bail!("CLICKHOUSE_MODE must be server, keeper or edge, not {other:?}"),
+    }
+}
+
+/// A comma-separated list from a variable: trimmed, empties dropped.
+pub fn list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// The name this container is reached at on the private network.
+pub fn own_host() -> String {
+    std::env::var("RAILWAY_PRIVATE_DOMAIN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// ClickHouse data directory: the volume mount.
@@ -38,6 +77,29 @@ pub struct Config {
     pub tls: Option<TlsConfig>,
     /// Seconds ClickHouse gets to stop after SIGTERM before it is killed.
     pub shutdown_timeout_secs: u64,
+    /// `Some` when `CLICKHOUSE_REPLICATION_ENABLED=true`.
+    pub replication: Option<ReplicationConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationConfig {
+    /// Keeper endpoints, `host:port`.
+    pub keeper_hosts: Vec<(String, u16)>,
+    /// This replica's name in Keeper. The service id, which survives a
+    /// rename of the service; the private domain does not.
+    pub replica: String,
+    /// The host the other replicas fetch parts from.
+    pub interserver_host: String,
+    pub interserver_password: Option<String>,
+    /// A replica that only joins databases already registered in Keeper. The
+    /// one node without it (the root) registers them.
+    pub join_only: bool,
+    /// `CLICKHOUSE_DB`: created as a replicated database.
+    pub database: Option<String>,
+    /// Seconds of replication delay above which the node reports unhealthy.
+    pub max_delay_secs: u64,
+    pub user: String,
+    pub password: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,12 +125,24 @@ impl Config {
 
         let tls = bool::env_bool("CLICKHOUSE_TLS_ENABLED", true).then(|| TlsConfig {
             cert_days: u32::env_parse("SSL_CERT_DAYS", 820).max(1),
-            hostnames: certificate_hostnames(&[
-                std::env::var("RAILWAY_TCP_PROXY_DOMAIN").ok(),
-                std::env::var("RAILWAY_PUBLIC_DOMAIN").ok(),
-                std::env::var("RAILWAY_PRIVATE_DOMAIN").ok(),
-            ]),
+            hostnames: certificate_hostnames(
+                &[
+                    std::env::var("RAILWAY_TCP_PROXY_DOMAIN").ok(),
+                    std::env::var("RAILWAY_PUBLIC_DOMAIN").ok(),
+                    std::env::var("RAILWAY_PRIVATE_DOMAIN").ok(),
+                ]
+                .into_iter()
+                // The edge's names, so a TLS connection through it matches.
+                .chain(list(&String::env_or("CLICKHOUSE_TLS_EXTRA_HOSTNAMES", "")).into_iter().map(Some))
+                .collect::<Vec<_>>(),
+            ),
         });
+
+        let replication = if bool::env_bool("CLICKHOUSE_REPLICATION_ENABLED", false) {
+            Some(replication_from_env()?)
+        } else {
+            None
+        };
 
         Ok(Self {
             data_dir: PathBuf::from(String::env_or(
@@ -81,8 +155,47 @@ impl Config {
             log_level: log_level(std::env::var("CLICKHOUSE_LOG_LEVEL").ok().as_deref()),
             tls,
             shutdown_timeout_secs: u64::env_parse("CLICKHOUSE_SHUTDOWN_TIMEOUT", 60),
+            replication,
         })
     }
+}
+
+fn replication_from_env() -> Result<ReplicationConfig> {
+    let keeper_hosts = keeper_hosts(&String::env_or("CLICKHOUSE_KEEPER_HOSTS", ""))?;
+    if keeper_hosts.is_empty() {
+        bail!("CLICKHOUSE_KEEPER_HOSTS must list the Keeper nodes when replication is on");
+    }
+    let password = std::env::var("CLICKHOUSE_PASSWORD").unwrap_or_default();
+    if password.is_empty() {
+        bail!("CLICKHOUSE_PASSWORD must be set when replication is on");
+    }
+    let non_empty = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    Ok(ReplicationConfig {
+        keeper_hosts,
+        replica: non_empty("RAILWAY_SERVICE_ID").unwrap_or_else(own_host),
+        interserver_host: own_host(),
+        interserver_password: non_empty("CLICKHOUSE_INTERSERVER_PASSWORD"),
+        join_only: bool::env_bool("CLICKHOUSE_REPLICA_JOIN_ONLY", false),
+        database: non_empty("CLICKHOUSE_DB"),
+        max_delay_secs: u64::env_parse("CLICKHOUSE_MAX_REPLICA_DELAY", 60),
+        user: non_empty("CLICKHOUSE_USER").unwrap_or_else(|| "default".to_string()),
+        password,
+    })
+}
+
+/// `host:port,host:port` into pairs; the port defaults to Keeper's 9181.
+pub fn keeper_hosts(raw: &str) -> Result<Vec<(String, u16)>> {
+    list(raw)
+        .into_iter()
+        .map(|entry| match entry.rsplit_once(':') {
+            Some((host, port)) if is_hostname(host) => match port.parse() {
+                Ok(port) => Ok((host.to_string(), port)),
+                Err(_) => bail!("bad port in Keeper host {entry:?}"),
+            },
+            None if is_hostname(&entry) => Ok((entry, 9181)),
+            _ => bail!("bad Keeper host {entry:?}"),
+        })
+        .collect()
 }
 
 /// Upstream starts a server whose `default` user has an empty password when
@@ -132,7 +245,7 @@ pub fn certificate_hostnames(domains: &[Option<String>]) -> Vec<String> {
     hosts
 }
 
-fn is_hostname(value: &str) -> bool {
+pub fn is_hostname(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
         && value
@@ -198,5 +311,27 @@ mod tests {
             vec!["clickhouse.railway.internal", "localhost", "proxy.rlwy.net"]
         );
         assert_eq!(certificate_hostnames(&[]), vec!["localhost"]);
+    }
+
+    #[test]
+    fn the_mode_defaults_to_server_and_rejects_unknown_values() {
+        assert_eq!(mode(None).unwrap(), Mode::Server);
+        assert_eq!(mode(Some("Keeper")).unwrap(), Mode::Keeper);
+        assert_eq!(mode(Some("edge")).unwrap(), Mode::Edge);
+        assert!(mode(Some("proxy")).is_err());
+    }
+
+    #[test]
+    fn keeper_hosts_take_an_optional_port() {
+        assert_eq!(
+            keeper_hosts("k1.railway.internal:9181, k2.railway.internal").unwrap(),
+            vec![
+                ("k1.railway.internal".to_string(), 9181),
+                ("k2.railway.internal".to_string(), 9181)
+            ]
+        );
+        assert!(keeper_hosts("k1:port").is_err());
+        assert!(keeper_hosts("<k1>").is_err());
+        assert!(keeper_hosts("").unwrap().is_empty());
     }
 }
