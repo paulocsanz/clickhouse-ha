@@ -161,6 +161,9 @@ pub struct ReplicationConfig {
     /// The host the other replicas fetch parts from.
     pub interserver_host: String,
     pub interserver_password: String,
+    /// The secret every replica authenticates to Keeper with. What a replica
+    /// creates there is then readable and writable by the replicas alone.
+    pub keeper_password: Option<String>,
     /// A replica that only joins databases already registered in Keeper. The
     /// one node without it (the root) registers them.
     pub join_only: bool,
@@ -499,6 +502,18 @@ pub fn duration_secs(raw: &str) -> Result<Option<u64>> {
     Ok(count.checked_mul(scale).filter(|secs| *secs > 0))
 }
 
+/// Keeper reads an identity as `user:password` and the server writes it
+/// into XML as is, so the secret is kept to characters that mean nothing in
+/// either.
+fn keeper_password(raw: Option<String>) -> Result<Option<String>> {
+    match raw {
+        Some(secret) if !secret.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) => {
+            bail!("CLICKHOUSE_KEEPER_PASSWORD may only hold letters, digits, '-', '_' and '.'")
+        }
+        other => Ok(other),
+    }
+}
+
 fn replication_from_env() -> Result<ReplicationConfig> {
     let keeper_hosts = keeper_hosts(&String::env_or("CLICKHOUSE_KEEPER_HOSTS", ""))?;
     if keeper_hosts.is_empty() {
@@ -519,6 +534,7 @@ fn replication_from_env() -> Result<ReplicationConfig> {
         replica: non_empty("RAILWAY_SERVICE_ID").unwrap_or_else(own_host),
         interserver_host: own_host(),
         interserver_password,
+        keeper_password: keeper_password(non_empty("CLICKHOUSE_KEEPER_PASSWORD"))?,
         join_only: bool::env_bool("CLICKHOUSE_REPLICA_JOIN_ONLY", false),
         database: non_empty("CLICKHOUSE_DB"),
         max_delay_secs: u64::env_parse("CLICKHOUSE_MAX_REPLICA_DELAY", 60),
@@ -885,6 +901,7 @@ mod tests {
             replica: "svc".into(),
             interserver_host: "ch".into(),
             interserver_password: "isp".into(),
+            keeper_password: None,
             join_only,
             database: None,
             max_delay_secs: 60,

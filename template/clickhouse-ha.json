@@ -60,6 +60,9 @@
         "CLICKHOUSE_INTERSERVER_PASSWORD": {
           "defaultValue": "${{Keeper-1.CLICKHOUSE_INTERSERVER_PASSWORD}}"
         },
+        "CLICKHOUSE_KEEPER_PASSWORD": {
+          "defaultValue": "${{Keeper-1.CLICKHOUSE_KEEPER_PASSWORD}}"
+        },
         "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
           "defaultValue": "${{ClickHouse HA.RAILWAY_PRIVATE_DOMAIN}}"
         }
@@ -177,6 +180,9 @@
         "CLICKHOUSE_INTERSERVER_PASSWORD": {
           "defaultValue": "${{ClickHouse-1.CLICKHOUSE_INTERSERVER_PASSWORD}}"
         },
+        "CLICKHOUSE_KEEPER_PASSWORD": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_KEEPER_PASSWORD}}"
+        },
         "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
           "defaultValue": "${{ClickHouse-1.CLICKHOUSE_TLS_EXTRA_HOSTNAMES}}"
         },
@@ -228,6 +234,9 @@
           "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}"
         },
         "CLICKHOUSE_INTERSERVER_PASSWORD": {
+          "defaultValue": "${{secret(32)}}"
+        },
+        "CLICKHOUSE_KEEPER_PASSWORD": {
           "defaultValue": "${{secret(32)}}"
         }
       },

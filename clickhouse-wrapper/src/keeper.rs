@@ -17,6 +17,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const CLIENT_PORT: u16 = 9181;
 pub const RAFT_PORT: u16 = 9234;
+/// The commands Keeper answers on its client port with no session, which is
+/// with no authentication. Upstream's default list also takes a snapshot,
+/// moves the leader and resets statistics for whoever asks; the health
+/// check needs `mntr` and nothing else.
+const FOUR_LETTER_WORDS: &str = "mntr,ruok";
 
 #[derive(Debug, Clone)]
 pub struct KeeperConfig {
@@ -76,6 +81,7 @@ pub fn render(config: &KeeperConfig, listen_host: Option<&str>) -> String {
          \x20   <keeper_server>\n\
          \x20       <tcp_port>{CLIENT_PORT}</tcp_port>\n\
          \x20       <server_id>{id}</server_id>\n\
+         \x20       <four_letter_word_white_list>{FOUR_LETTER_WORDS}</four_letter_word_white_list>\n\
          \x20       <log_storage_path>{logs}</log_storage_path>\n\
          \x20       <snapshot_storage_path>{snapshots}</snapshot_storage_path>\n\
          \x20       <raft_configuration>\n",
@@ -182,6 +188,7 @@ mod tests {
         let xml = render(&config, Some("::"));
         assert!(xml.contains("<server_id>2</server_id>"));
         assert!(xml.contains("<tcp_port>9181</tcp_port>"));
+        assert!(xml.contains("<four_letter_word_white_list>mntr,ruok</four_letter_word_white_list>"));
         assert!(xml.contains(
             "<server><id>3</id><hostname>k3.railway.internal</hostname><port>9234</port></server>"
         ));

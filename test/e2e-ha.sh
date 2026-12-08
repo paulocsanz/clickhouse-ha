@@ -73,6 +73,7 @@ replica() { # replica <name> [docker run args...]: a server with replication on
 	run "$name" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_DB=app \
 		-e CLICKHOUSE_REPLICATION_ENABLED=true -e "CLICKHOUSE_KEEPER_HOSTS=$KEEPER_HOSTS" \
 		-e CLICKHOUSE_INTERSERVER_PASSWORD=e2e-interserver \
+		-e CLICKHOUSE_KEEPER_PASSWORD=e2e-keeper \
 		-e "RAILWAY_SERVICE_ID=id-$name" -e "CLICKHOUSE_TLS_EXTRA_HOSTNAMES=$EDGE" "$@"
 }
 
@@ -171,6 +172,23 @@ check "a table created on one replica appears on the other" eventually 30 \
 query "$S1" "CREATE DATABASE later ENGINE = Replicated('/clickhouse/databases/later', '{shard}', '{replica}')"
 check "a database created on one replica appears on the other" eventually 45 \
 	bash -c "[ \"\$(docker exec $S2 clickhouse-client --host localhost --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'later'\")\" = Replicated ]"
+
+echo "== keeper holds the cluster's nodes for the replicas alone"
+keeper_client() { # keeper_client <query> [client args...]: from the second replica, against the first Keeper
+	local q=$1
+	shift
+	docker exec "$S2" clickhouse-keeper-client -h "$K1" -p 9181 "$@" -q "$q" 2>&1
+}
+grep -q 'Not authenticated' <<<"$(keeper_client 'ls /clickhouse')" &&
+	pass "a session with no identity cannot list them" || fail "a session with no identity cannot list them"
+grep -q 'Not authenticated' <<<"$(keeper_client 'create /clickhouse/intruder x')" &&
+	pass "nor write next to them" || fail "nor write next to them"
+grep -q 'Not authenticated' <<<"$(keeper_client 'ls /clickhouse' --identity clickhouse:wrong)" &&
+	pass "nor does a wrong secret" || fail "nor does a wrong secret"
+grep -q 'databases' <<<"$(keeper_client 'ls /clickhouse' --identity clickhouse:e2e-keeper)" &&
+	pass "the replicas' identity reads them" || fail "the replicas' identity reads them"
+is "a snapshot cannot be asked for without a session" \
+	"$(docker exec "$K1" bash -c 'exec 3<>/dev/tcp/127.0.0.1/9181; printf csnp >&3; cat <&3')" ""
 
 echo "== edge"
 run "$EDGE" -e CLICKHOUSE_MODE=edge -e "CLICKHOUSE_NODES=$S1,$S2"

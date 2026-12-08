@@ -64,7 +64,7 @@ replicas, three Keeper nodes and the edge. All of them run this image.
 
 | Service | Variables | |
 |---|---|---|
-| Replica | `CLICKHOUSE_REPLICATION_ENABLED=true`, `CLICKHOUSE_KEEPER_HOSTS` (`host:9181,...`), `CLICKHOUSE_INTERSERVER_PASSWORD` (required; the template generates it on `Keeper-1`, since a generated variable is skipped on a service that already exists) | Every replica holds all the data and takes reads and writes. One shard |
+| Replica | `CLICKHOUSE_REPLICATION_ENABLED=true`, `CLICKHOUSE_KEEPER_HOSTS` (`host:9181,...`), `CLICKHOUSE_INTERSERVER_PASSWORD` (required; the template generates it on `Keeper-1`, since a generated variable is skipped on a service that already exists), `CLICKHOUSE_KEEPER_PASSWORD` (the secret the replicas authenticate to Keeper with, generated the same way; without it Keeper is open) | Every replica holds all the data and takes reads and writes. One shard |
 | Added replica | the same, plus `CLICKHOUSE_REPLICA_JOIN_ONLY=true` | Joins the databases the first replica registered; never registers one itself |
 | Keeper | `CLICKHOUSE_MODE=keeper`, `KEEPER_RAFT_HOSTS` (the same hostnames in the same order on every node) | Client port 9181, Raft 9234, `/health` on 8080. A node's Raft id is its position in the list |
 | Edge | `CLICKHOUSE_MODE=edge`, `CLICKHOUSE_NODES` (replica hostnames) | 8123, 9000, 8443 and 9440 passed through to the first healthy replica; stats on 8404 |
@@ -184,7 +184,11 @@ that server as the first replica of a cluster.
 
 ## Not done yet
 
-- Authentication on Keeper. Anything on the private network of the environment can reach port 9181.
+- Keeper is only half closed. With `CLICKHOUSE_KEEPER_PASSWORD` the replicas authenticate and everything they
+  create is theirs alone: a session without the secret can neither read nor change it. Still open to anything on
+  the private network of the environment: the list of names at the root of Keeper and creating nodes there, the
+  `mntr` and `ruok` commands, and the Raft port 9234. A cluster created before the secret existed keeps its old
+  nodes open.
 - One certificate authority for the cluster. Each replica has its own, so a client that verifies TLS through the
   edge has to trust all of them.
 - Changing the number of Keeper nodes.

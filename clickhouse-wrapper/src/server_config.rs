@@ -38,6 +38,8 @@ pub const CLIENT_CONFIG_D: &str = "/etc/clickhouse-client/config.d";
 pub const USERS_D: &str = "/etc/clickhouse-server/users.d";
 /// Every replicated database lives under this path in Keeper.
 pub const KEEPER_DATABASES: &str = "/clickhouse/databases";
+/// The name the replicas authenticate to Keeper under.
+pub const KEEPER_USER: &str = "clickhouse";
 /// The user the replicas of one cluster authenticate to each other as.
 const CLUSTER_USER: &str = "clickhouse";
 const PROFILE: &str = "railway_replicated";
@@ -113,6 +115,14 @@ fn render_replication(replication: &ReplicationConfig) -> String {
         xml.push_str(&format!(
             "        <node><host>{}</host><port>{port}</port></node>\n",
             escape(host)
+        ));
+    }
+    // With an identity the server creates its nodes for that identity only:
+    // a session without it can neither read nor change them.
+    if let Some(password) = &replication.keeper_password {
+        xml.push_str(&format!(
+            "        <identity>{KEEPER_USER}:{}</identity>\n",
+            escape(password)
         ));
     }
     xml.push_str("    </zookeeper>\n");
@@ -267,6 +277,7 @@ mod tests {
             replica: "svc-1".into(),
             interserver_host: "ch-1.internal".into(),
             interserver_password: "a&b".into(),
+            keeper_password: Some("k-secret".into()),
             join_only: false,
             database: Some("railway".into()),
             max_delay_secs: 60,
@@ -279,6 +290,9 @@ mod tests {
         assert!(xml.contains("<replica>svc-1</replica>"));
         assert!(xml.contains("<interserver_http_host>ch-1.internal</interserver_http_host>"));
         assert!(xml.contains("<password>a&amp;b</password>"));
+        assert!(xml.contains("<identity>clickhouse:k-secret</identity>"));
+        let open = ReplicationConfig { keeper_password: None, ..replication.clone() };
+        assert!(!render("information", None, None, Some(&open)).contains("<identity>"));
         // The server's own password never lands in this file.
         assert!(!xml.contains(">pw<"));
     }
