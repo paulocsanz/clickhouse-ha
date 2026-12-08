@@ -122,7 +122,9 @@ service that was backing up and becomes the first replica of a cluster goes on i
 
 A restore is for a new standalone service with an empty volume: set the `CLICKHOUSE_RESTORE_FROM_*` variables and
 either the name of the backup or a moment. A moment restores to the last backup before it, so to the hour with the
-default schedule, not to the second; a moment before the first backup restores nothing and the log says so. The
+default schedule, not to the second. A restore that cannot be done (a moment before the first backup, a backup
+that does not exist, a bucket that does not answer) logs `restore: failed` with the reason and the container stops
+with an error: a service asked to restore never starts empty. The
 variables mirror the backup ones (`CLICKHOUSE_BACKUP_X` on the source is `CLICKHOUSE_RESTORE_FROM_X` on the new
 service), which is the shape the platform's point-in-time restore stages. It runs before the service starts for good and logs `restore: finished` or
 `restore: failed`; a marker on the volume keeps a restart from running it again. The backup of a cluster restores

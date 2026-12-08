@@ -118,6 +118,12 @@ next_incremental() { # next_incremental <container>
 	return 1
 }
 
+# A service asked to restore that could not: its container is gone with an
+# error instead of serving an empty database.
+stopped_with_error() { # stopped_with_error <container>
+	[[ "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$1")" =~ ^exited\ [1-9] ]]
+}
+
 eventually() { # eventually <seconds> <command...>
 	local seconds=$1
 	shift
@@ -177,10 +183,11 @@ done
 
 echo "== first boot with a bucket"
 SRC="$PREFIX-src"
-# shellcheck disable=SC2046
-start "$SRC" $(bucket_env CLICKHOUSE_BACKUP_) \
-	-e CLICKHOUSE_BACKUP_FULL_EVERY=1h -e CLICKHOUSE_BACKUP_INCREMENTAL_EVERY=8s
-check "/health answers 200" wait_healthy "$SRC"
+# The service holds its data before it is given a bucket, the way backups are
+# turned on for one that exists. Seeded after that boot instead, the rows race
+# the first full backup, which starts as soon as the server answers.
+start "$SRC"
+check "/health answers 200 before there is a bucket" wait_healthy "$SRC"
 query "$SRC" "CREATE DATABASE app"
 query "$SRC" "CREATE TABLE app.t (id UInt64, s String) ENGINE = MergeTree ORDER BY id"
 query "$SRC" "INSERT INTO app.t SELECT number, toString(number) FROM numbers(50000)"
@@ -188,6 +195,12 @@ query "$SRC" "CREATE VIEW app.v AS SELECT count() AS n FROM app.t"
 query "$SRC" "CREATE USER reader IDENTIFIED BY 'reader-password'"
 query "$SRC" "GRANT SELECT ON app.* TO reader"
 query "$SRC" "CREATE FUNCTION plus_one AS x -> x + 1"
+docker stop -t 60 "$SRC" >/dev/null
+docker rm "$SRC" >/dev/null
+# shellcheck disable=SC2046
+start "$SRC" $(bucket_env CLICKHOUSE_BACKUP_) \
+	-e CLICKHOUSE_BACKUP_FULL_EVERY=1h -e CLICKHOUSE_BACKUP_INCREMENTAL_EVERY=8s
+check "/health answers 200" wait_healthy "$SRC"
 check "a full backup is taken without being asked" wait_log "$SRC" '"kind":"full".*backup: finished\|backup: finished.*"kind":"full"'
 FULL=$(finished "$SRC" full)
 [[ "$FULL" =~ ^[0-9]{8}T[0-9]{6}Z/full$ ]] && pass "it is named <time>/full ($FULL)" || fail "it is named <time>/full ($FULL)"
@@ -302,7 +315,7 @@ TOO_EARLY="$PREFIX-too-early"
 start "$TOO_EARLY" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e CLICKHOUSE_RECOVERY_TARGET_TIME=2000-01-01T00:00:00Z
 check "a moment before the first backup: the log says the restore failed" wait_log "$TOO_EARLY" 'restore: failed'
 grep -q 'no complete backup taken at or before' <<<"$(logs "$TOO_EARLY")" && pass "and why" || fail "and why"
-check "the database still starts" wait_healthy "$TOO_EARLY"
+check "and the container stops instead of serving an empty database" eventually 30 stopped_with_error "$TOO_EARLY"
 
 # shellcheck disable=SC2046
 output=$(docker run --rm --label "$LABEL" --network "$NET" -e "CLICKHOUSE_PASSWORD=$PASSWORD" \
@@ -329,7 +342,11 @@ MISSING="$PREFIX-missing"
 # shellcheck disable=SC2046
 start "$MISSING" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e CLICKHOUSE_RESTORE_BACKUP=19700101T000000Z/full
 check "the log says the restore failed" wait_log "$MISSING" 'restore: failed'
-check "/health answers 200" wait_healthy "$MISSING"
+check "the container stops instead of serving an empty database" eventually 30 stopped_with_error "$MISSING"
+docker start "$MISSING" >/dev/null
+check "started again, it stops again" eventually 60 stopped_with_error "$MISSING"
+[ "$(logs "$MISSING" | grep -c 'restore: failed')" -ge 2 ] &&
+	pass "and tried the restore again" || fail "and tried the restore again"
 
 echo "== a bucket the server cannot reach"
 BAD="$PREFIX-bad"

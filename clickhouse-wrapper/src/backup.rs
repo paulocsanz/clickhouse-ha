@@ -103,6 +103,9 @@ const ACCESS_TABLES: &[&str] = &[
     "quotas",
     "functions",
 ];
+/// A service asked to restore never starts without what it was asked for:
+/// started empty, it would pass for the restored database.
+const REFUSED: &str = "the restore this service was asked for did not happen: it does not start";
 /// How often a running backup or restore is looked at.
 const POLL: Duration = Duration::from_secs(2);
 /// The longest the scheduler sleeps before it looks at the clock again.
@@ -541,7 +544,7 @@ async fn restore_pass(
                 Ok(backup) => backup,
                 Err(e) => {
                     error!(target_time = %asked, error = %format!("{e:#}"), "restore: failed");
-                    return Ok(());
+                    return Err(e.context(REFUSED));
                 }
             }
         }
@@ -623,6 +626,7 @@ async fn restore_pass(
         }
         Err(e) => {
             error!(backup, error = %format!("{e:#}"), "restore: failed");
+            return Err(e.context(REFUSED));
         }
     }
     Ok(())
