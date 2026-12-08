@@ -106,7 +106,8 @@ when that one fails: replication is asynchronous, and a client spread across rep
 | `CLICKHOUSE_BACKUP_FULL_EVERY` | `24h` | Time between full backups (`s`, `m`, `h`, `d`) |
 | `CLICKHOUSE_BACKUP_INCREMENTAL_EVERY` | `1h` | Time between incrementals; `off` takes full backups only |
 | `CLICKHOUSE_RESTORE_FROM_BUCKET`, `_KEY`, `_SECRET`, `_ENDPOINT`, `_PATH` | none | The bucket to restore from |
-| `CLICKHOUSE_RESTORE_BACKUP` | required with the above | The backup to restore, `<folder>/<backup>` as the source logged it |
+| `CLICKHOUSE_RESTORE_BACKUP` | one of the two with the above | The backup to restore, `<folder>/<backup>` as the source logged it |
+| `CLICKHOUSE_RECOVERY_TARGET_TIME` | one of the two with the above | A moment in UTC (`2026-12-08T01:30:00Z`): the newest complete backup that started at or before it is restored |
 
 A full backup and its incrementals share a folder named after the time of the full
 (`20261207T233000Z/full`, `20261207T233000Z/incr-20261208T003000Z`). Each incremental holds what changed since the
@@ -120,7 +121,10 @@ not behind the others. The other replicas can carry the same variables; they log
 service that was backing up and becomes the first replica of a cluster goes on in the same folder.
 
 A restore is for a new standalone service with an empty volume: set the `CLICKHOUSE_RESTORE_FROM_*` variables and
-the name of the backup. It runs before the service starts for good and logs `restore: finished` or
+either the name of the backup or a moment. A moment restores to the last backup before it, so to the hour with the
+default schedule, not to the second; a moment before the first backup restores nothing and the log says so. The
+variables mirror the backup ones (`CLICKHOUSE_BACKUP_X` on the source is `CLICKHOUSE_RESTORE_FROM_X` on the new
+service), which is the shape the platform's point-in-time restore stages. It runs before the service starts for good and logs `restore: finished` or
 `restore: failed`; a marker on the volume keeps a restart from running it again. The backup of a cluster restores
 the same way: the tables come back with their plain engines (`ReplicatedMergeTree` as `MergeTree`) in plain
 databases, and the service can be made a cluster afterwards like any other. For that, the restore runs in a server

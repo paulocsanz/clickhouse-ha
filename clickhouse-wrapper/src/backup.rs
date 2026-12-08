@@ -40,10 +40,13 @@
 //! all: the first one (config.rs), and only while it is not behind the
 //! others.
 //!
-//! **Restore.** With `CLICKHOUSE_RESTORE_FROM_*` and
-//! `CLICKHOUSE_RESTORE_BACKUP=<folder>/<backup>`, a standalone service
-//! restores that backup before it starts for good, and a marker on the volume
-//! keeps it from doing so again. It is meant for a new service with an empty
+//! **Restore.** With `CLICKHOUSE_RESTORE_FROM_*` and either
+//! `CLICKHOUSE_RESTORE_BACKUP=<folder>/<backup>` or
+//! `CLICKHOUSE_RECOVERY_TARGET_TIME=<moment>`, a standalone service restores
+//! a backup before it starts for good, and a marker on the volume keeps it
+//! from doing so again. With a moment, the backup is the newest complete one
+//! that started at or before it: the bucket is listed with `clickhouse-disks`,
+//! which reads the disk the server was given and needs no server running. It is meant for a new service with an empty
 //! volume: ClickHouse refuses to restore over a table that holds rows.
 //!
 //! The restore runs in a server of its own, started with a Keeper inside it
@@ -63,7 +66,7 @@
 //! it under the source's disk name, which the restoring server does not have.
 
 use crate::client::Client;
-use crate::config::{BackupConfig, Config, RestoreConfig, S3Location};
+use crate::config::{BackupConfig, Config, RestoreConfig, RestoreTarget, S3Location};
 use crate::health_server::AppState;
 use crate::keeper::{CLIENT_PORT, RAFT_PORT};
 use crate::process_manager;
@@ -85,6 +88,10 @@ const RESTORE_MARKER: &str = ".railway-restore.json";
 /// Where the Keeper of a restore keeps its files, on the volume.
 const PASS_KEEPER_DIR: &str = "railway-restore-keeper";
 const FULL: &str = "full";
+/// The object that makes a folder in the bucket a backup: written last.
+const MANIFEST: &str = ".backup";
+/// The longest one listing of the bucket may take.
+const LIST_TIMEOUT: Duration = Duration::from_secs(120);
 const INCREMENTAL_PREFIX: &str = "incr-";
 const SERVER_DATABASES: &[&str] = &["system", "information_schema", "INFORMATION_SCHEMA"];
 /// The tables of `system` that hold what the user created.
@@ -355,10 +362,107 @@ async fn run(client: &Client, statement: &str, done: &str) -> Result<Progress> {
     }
 }
 
+/// Whether a name is a moment the way backups are named: `20261207T233000Z`.
+fn is_stamp(name: &str) -> bool {
+    name.len() == 16
+        && name.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'T',
+            15 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// The names in a folder of the bucket.
+trait Bucket {
+    async fn list(&self, folder: &str) -> Result<Vec<String>>;
+}
+
+/// The restore disk, listed with `clickhouse-disks`.
+struct RestoreDisk {
+    server_config: PathBuf,
+}
+
+impl Bucket for RestoreDisk {
+    async fn list(&self, folder: &str) -> Result<Vec<String>> {
+        let folder = if folder.is_empty() { "." } else { folder };
+        let listing = tokio::process::Command::new("clickhouse-disks")
+            .arg("--config-file")
+            .arg(&self.server_config)
+            .args(["--disk", RESTORE_DISK, "--query"])
+            .arg(format!("ls --all {folder}"))
+            .current_dir("/tmp")
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(LIST_TIMEOUT, listing)
+            .await
+            .context("listing the bucket took too long")?
+            .context("failed to run clickhouse-disks")?;
+        // It reports some failures with a zero exit status.
+        let complaint = String::from_utf8_lossy(&output.stderr);
+        if let Some(line) = complaint.lines().find(|line| !line.trim().is_empty()) {
+            bail!("listing the bucket failed: {}", line.trim());
+        }
+        if !output.status.success() {
+            bail!("listing the bucket failed: {}", output.status);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect())
+    }
+}
+
+/// The newest complete backup that started at or before `stamp`; `None` when
+/// the bucket has none that old. An incremental counts only with the full of
+/// its folder, which a restore reads first.
+async fn newest_at(bucket: &impl Bucket, stamp: &str) -> Result<Option<String>> {
+    let at_or_before = |names: Vec<String>, prefix: &str| {
+        let mut names: Vec<String> = names
+            .into_iter()
+            .filter(|name| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|taken| is_stamp(taken) && taken <= stamp)
+            })
+            .collect();
+        names.sort();
+        names.reverse();
+        names
+    };
+    for chain in at_or_before(bucket.list("").await?, "") {
+        let complete = |names: Vec<String>| names.iter().any(|name| name == MANIFEST);
+        if !complete(bucket.list(&format!("{chain}/{FULL}")).await?) {
+            continue;
+        }
+        for incremental in at_or_before(bucket.list(&chain).await?, INCREMENTAL_PREFIX) {
+            let backup = format!("{chain}/{incremental}");
+            if complete(bucket.list(&backup).await?) {
+                return Ok(Some(backup));
+            }
+        }
+        return Ok(Some(format!("{chain}/{FULL}")));
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Restored {
+    /// What the service was asked for: the name of a backup, or a moment.
+    /// Absent from a marker written when only names could be asked for.
+    #[serde(default)]
+    asked: String,
     backup: String,
     finished_at: u64,
+}
+
+impl Restored {
+    fn asked(&self) -> &str {
+        if self.asked.is_empty() {
+            &self.backup
+        } else {
+            &self.asked
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -367,7 +471,7 @@ pub enum RestoreState {
     /// Asked for, and this volume has not been restored yet.
     Pending,
     Done,
-    /// The volume was restored from this other backup.
+    /// The volume was restored for another name or moment: this backup.
     Other(String),
 }
 
@@ -377,7 +481,7 @@ pub fn restore_state(data_dir: &Path, restore: Option<&RestoreConfig>) -> Restor
     };
     match read_json::<Restored>(&data_dir.join(RESTORE_MARKER)) {
         None => RestoreState::Pending,
-        Some(done) if done.backup == restore.backup => RestoreState::Done,
+        Some(done) if done.asked() == restore.target.asked() => RestoreState::Done,
         Some(done) => RestoreState::Other(done.backup),
     }
 }
@@ -393,13 +497,13 @@ pub async fn restore_if_asked(config: &Config, args: &[String], health: &AppStat
     match restore_state(&config.data_dir, Some(restore)) {
         RestoreState::NotAsked => Ok(false),
         RestoreState::Done => {
-            info!(backup = %restore.backup, "restore: already done on this volume");
+            info!(asked = %restore.target.asked(), "restore: already done on this volume");
             Ok(false)
         }
         RestoreState::Other(done) => {
             warn!(
                 restored = %done,
-                asked = %restore.backup,
+                asked = %restore.target.asked(),
                 "restore: this volume was already restored from another backup; nothing is restored again"
             );
             Ok(false)
@@ -423,6 +527,27 @@ async fn restore_pass(
     args: &[String],
     health: &AppState,
 ) -> Result<()> {
+    let started = now();
+    let backup = match &restore.target {
+        RestoreTarget::Backup(name) => name.clone(),
+        RestoreTarget::Time { asked, stamp } => {
+            let disk = RestoreDisk {
+                server_config: config.config_d.with_file_name("config.xml"),
+            };
+            let found = newest_at(&disk, stamp).await.and_then(|found| {
+                found.context("the bucket has no complete backup taken at or before that moment")
+            });
+            match found {
+                Ok(backup) => backup,
+                Err(e) => {
+                    error!(target_time = %asked, error = %format!("{e:#}"), "restore: failed");
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let backup = backup.as_str();
+
     let keeper_dir = config.data_dir.join(PASS_KEEPER_DIR);
     let drop_in = config.config_d.join(PASS_DROP_IN_NAME);
     // A restore that died halfway left its Keeper behind.
@@ -433,8 +558,12 @@ async fn restore_pass(
         &render_pass(&keeper_dir),
     )?;
 
-    info!(backup = %restore.backup, "restore: started");
-    let started = now();
+    match &restore.target {
+        RestoreTarget::Backup(_) => info!(backup, "restore: started"),
+        RestoreTarget::Time { asked, .. } => {
+            info!(backup, target_time = %asked, "restore: started")
+        }
+    }
     let shutdown_timeout = Duration::from_secs(config.shutdown_timeout_secs);
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut child = process_manager::spawn_server(args, false)?;
@@ -446,7 +575,7 @@ async fn restore_pass(
         &restore.credentials.user,
         &restore.credentials.password,
     );
-    let statement = restore_statement(&restore.backup);
+    let statement = restore_statement(backup);
     let end = tokio::select! {
         _ = child.wait() => PassEnd::ServerStopped,
         _ = sigterm.recv() => PassEnd::Terminated,
@@ -479,12 +608,13 @@ async fn restore_pass(
             write_json(
                 &config.data_dir.join(RESTORE_MARKER),
                 &Restored {
-                    backup: restore.backup.clone(),
+                    asked: restore.target.asked().to_string(),
+                    backup: backup.to_string(),
                     finished_at: now(),
                 },
             )?;
             info!(
-                backup = %restore.backup,
+                backup,
                 files = %progress.files,
                 bytes = %progress.bytes,
                 seconds = now().saturating_sub(started),
@@ -492,7 +622,7 @@ async fn restore_pass(
             );
         }
         Err(e) => {
-            error!(backup = %restore.backup, error = %format!("{e:#}"), "restore: failed");
+            error!(backup, error = %format!("{e:#}"), "restore: failed");
         }
     }
     Ok(())
@@ -820,43 +950,115 @@ mod tests {
     #[test]
     fn a_restore_is_pending_until_the_volume_carries_its_marker() {
         let dir = tempfile::tempdir().unwrap();
-        let restore = RestoreConfig {
+        let restore = |target| RestoreConfig {
             location: location("src"),
-            backup: "c/full".into(),
+            target,
             credentials: credentials(),
         };
+        let named = restore(RestoreTarget::Backup("c/full".into()));
+        let marked = |asked: &str, backup: &str| {
+            let done = Restored {
+                asked: asked.into(),
+                backup: backup.into(),
+                finished_at: 1,
+            };
+            write_json(&dir.path().join(RESTORE_MARKER), &done).unwrap();
+        };
         assert_eq!(restore_state(dir.path(), None), RestoreState::NotAsked);
-        assert_eq!(
-            restore_state(dir.path(), Some(&restore)),
-            RestoreState::Pending
-        );
+        assert_eq!(restore_state(dir.path(), Some(&named)), RestoreState::Pending);
 
-        let marker = dir.path().join(RESTORE_MARKER);
-        write_json(
-            &marker,
-            &Restored {
-                backup: "c/full".into(),
-                finished_at: 1,
-            },
+        marked("c/full", "c/full");
+        assert_eq!(restore_state(dir.path(), Some(&named)), RestoreState::Done);
+        // A marker written when only names could be asked for.
+        std::fs::write(
+            dir.path().join(RESTORE_MARKER),
+            r#"{"backup":"c/full","finished_at":1}"#,
         )
         .unwrap();
-        assert_eq!(
-            restore_state(dir.path(), Some(&restore)),
-            RestoreState::Done
-        );
+        assert_eq!(restore_state(dir.path(), Some(&named)), RestoreState::Done);
 
-        write_json(
-            &marker,
-            &Restored {
-                backup: "b/full".into(),
-                finished_at: 1,
-            },
-        )
-        .unwrap();
+        marked("b/full", "b/full");
         assert_eq!(
-            restore_state(dir.path(), Some(&restore)),
+            restore_state(dir.path(), Some(&named)),
             RestoreState::Other("b/full".into())
         );
+
+        // A moment is done when the volume was restored for that moment,
+        // whichever backup it was then.
+        let at = restore(RestoreTarget::Time {
+            asked: "2026-12-08T01:30:00.000Z".into(),
+            stamp: "20261208T013000Z".into(),
+        });
+        assert_eq!(
+            restore_state(dir.path(), Some(&at)),
+            RestoreState::Other("b/full".into())
+        );
+        marked("2026-12-08T01:30:00.000Z", "c/incr-20261208T010000Z");
+        assert_eq!(restore_state(dir.path(), Some(&at)), RestoreState::Done);
+    }
+
+    /// A bucket as the names in each of its folders.
+    struct Listed(Vec<(&'static str, Vec<&'static str>)>);
+
+    impl Bucket for Listed {
+        async fn list(&self, folder: &str) -> Result<Vec<String>> {
+            Ok(self
+                .0
+                .iter()
+                .find(|(name, _)| *name == folder)
+                .map(|(_, names)| names.iter().map(|n| n.to_string()).collect())
+                .unwrap_or_default())
+        }
+    }
+
+    fn bucket() -> Listed {
+        Listed(vec![
+            ("", vec!["20261207T000000Z", "20261208T000000Z", "20261209T000000Z", "notes"]),
+            ("20261207T000000Z", vec!["full", "incr-20261207T010000Z", "incr-20261207T020000Z"]),
+            ("20261207T000000Z/full", vec![".backup", "data", "metadata"]),
+            ("20261207T000000Z/incr-20261207T010000Z", vec![".backup"]),
+            // Cut short: no manifest.
+            ("20261207T000000Z/incr-20261207T020000Z", vec!["data"]),
+            ("20261208T000000Z", vec!["full", "incr-20261208T010000Z", "incr-latest"]),
+            ("20261208T000000Z/full", vec![".backup", "data"]),
+            ("20261208T000000Z/incr-20261208T010000Z", vec![".backup"]),
+            // A full that never finished, and an incremental on top of it.
+            ("20261209T000000Z", vec!["full", "incr-20261209T010000Z"]),
+            ("20261209T000000Z/full", vec!["data"]),
+            ("20261209T000000Z/incr-20261209T010000Z", vec![".backup"]),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_moment_gets_the_newest_complete_backup_at_or_before_it() {
+        let bucket = bucket();
+        for (stamp, backup) in [
+            // Before the first backup: nothing to restore.
+            ("20261206T235959Z", None),
+            ("20261207T000000Z", Some("20261207T000000Z/full")),
+            ("20261207T005959Z", Some("20261207T000000Z/full")),
+            ("20261207T010000Z", Some("20261207T000000Z/incr-20261207T010000Z")),
+            // The incremental of 02:00 has no manifest: the one before it.
+            ("20261207T230000Z", Some("20261207T000000Z/incr-20261207T010000Z")),
+            ("20261208T003000Z", Some("20261208T000000Z/full")),
+            // The folder of the 9th has no full: the last backup of the 8th.
+            ("20261209T120000Z", Some("20261208T000000Z/incr-20261208T010000Z")),
+        ] {
+            assert_eq!(
+                newest_at(&bucket, stamp).await.unwrap().as_deref(),
+                backup,
+                "{stamp}"
+            );
+        }
+        assert_eq!(newest_at(&Listed(vec![]), "20261209T120000Z").await.unwrap(), None);
+    }
+
+    #[test]
+    fn a_stamp_is_a_moment_the_way_backups_are_named() {
+        assert!(is_stamp("20261207T233000Z"));
+        for name in ["", "full", "20261207T233000", "20261207 233000Z", "2026-12-07T23:30Z"] {
+            assert!(!is_stamp(name), "{name:?}");
+        }
     }
 
     #[test]

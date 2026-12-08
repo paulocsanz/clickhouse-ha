@@ -151,6 +151,15 @@ replication_env() { # replication_env <keeper> <replica name>
 	echo "-e CLICKHOUSE_REPLICATION_ENABLED=true -e CLICKHOUSE_KEEPER_HOSTS=$1:9181 -e CLICKHOUSE_INTERSERVER_PASSWORD=e2e-interserver -e RAILWAY_SERVICE_ID=id-$2"
 }
 
+# A backup's moment the way the platform writes one: 2026-12-08T01:30:00.000Z.
+moment_of() { # moment_of <backup>
+	sed -E 's/.*([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3T\4:\5:\6.000Z/' <<<"${1%/full}"
+}
+
+restored_from() { # restored_from <container>: the backup its restore read
+	logs "$1" | grep 'restore: started' | tail -1 | sed -E 's/.*"backup":"([^"]+)".*/\1/'
+}
+
 bucket_env() { # bucket_env <variable prefix> [secret]
 	echo "-e ${1}BUCKET=$BUCKET -e ${1}KEY=$S3_KEY -e ${1}SECRET=${2:-$S3_SECRET} -e ${1}ENDPOINT=http://$MINIO:9000 -e ${1}REGION=auto"
 }
@@ -253,6 +262,54 @@ start "$OLD" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RESTORE_BACKU
 check "the restore finishes" wait_log "$OLD" 'restore: finished'
 check "/health answers 200" wait_healthy "$OLD"
 [ "$(query "$OLD" "SELECT count() FROM app.t")" = "50000" ] && pass "it has the rows of that moment" || fail "it has the rows of that moment"
+
+echo "== restore to a moment"
+# What the platform does for a restore to a point in time: the source's
+# bucket variables under the restore prefix, region included, and a moment.
+AT_INCR="$PREFIX-at-incr"
+# shellcheck disable=SC2046
+start "$AT_INCR" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RECOVERY_TARGET_TIME=$(moment_of "$INCR")"
+check "the restore finishes" wait_log "$AT_INCR" 'restore: finished'
+check "/health answers 200" wait_healthy "$AT_INCR"
+is "the moment of an incremental restores that incremental" "$(restored_from "$AT_INCR")" "$INCR"
+is "with its rows" "$(query "$AT_INCR" "SELECT count() FROM app.t")" "57000"
+is "listing the bucket left nothing of root's on the volume" \
+	"$(docker exec "$AT_INCR" find /var/lib/clickhouse -maxdepth 1 -user root ! -name '.railway-*' | paste -sd' ' -)" ""
+docker restart -t 60 "$AT_INCR" >/dev/null
+check "/health answers 200 after a restart" wait_healthy "$AT_INCR"
+check "the restore is not run again" wait_log "$AT_INCR" 'restore: already done'
+is "no row is doubled" "$(query "$AT_INCR" "SELECT count() FROM app.t")" "57000"
+
+AT_FULL="$PREFIX-at-full"
+# shellcheck disable=SC2046
+start "$AT_FULL" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RECOVERY_TARGET_TIME=$(moment_of "$FULL")"
+check "the restore finishes" wait_log "$AT_FULL" 'restore: finished'
+check "/health answers 200" wait_healthy "$AT_FULL"
+is "the moment of the full restores the full, not what came after" "$(restored_from "$AT_FULL")" "$FULL"
+is "with the rows of that moment" "$(query "$AT_FULL" "SELECT count() FROM app.t")" "50000"
+
+AT_NOW="$PREFIX-at-now"
+NEWEST=$(finished "$SRC" incremental)
+# shellcheck disable=SC2046
+start "$AT_NOW" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RECOVERY_TARGET_TIME=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+check "the restore finishes" wait_log "$AT_NOW" 'restore: finished'
+[[ "$(restored_from "$AT_NOW")" > "$NEWEST" || "$(restored_from "$AT_NOW")" == "$NEWEST" ]] &&
+	pass "this moment restores the newest backup ($(restored_from "$AT_NOW"))" ||
+	fail "this moment restores the newest backup ($(restored_from "$AT_NOW"), had $NEWEST)"
+
+TOO_EARLY="$PREFIX-too-early"
+# shellcheck disable=SC2046
+start "$TOO_EARLY" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e CLICKHOUSE_RECOVERY_TARGET_TIME=2000-01-01T00:00:00Z
+check "a moment before the first backup: the log says the restore failed" wait_log "$TOO_EARLY" 'restore: failed'
+grep -q 'no complete backup taken at or before' <<<"$(logs "$TOO_EARLY")" && pass "and why" || fail "and why"
+check "the database still starts" wait_healthy "$TOO_EARLY"
+
+# shellcheck disable=SC2046
+output=$(docker run --rm --label "$LABEL" --network "$NET" -e "CLICKHOUSE_PASSWORD=$PASSWORD" \
+	$(bucket_env CLICKHOUSE_RESTORE_FROM_) -e CLICKHOUSE_RECOVERY_TARGET_TIME=yesterday "$IMAGE" 2>&1) && status=0 || status=$?
+[ "$status" -ne 0 ] && grep -q "CLICKHOUSE_RECOVERY_TARGET_TIME must be a UTC moment" <<<"$output" &&
+	pass "a moment that is not one stops the container, and the log says so" ||
+	fail "a moment that is not one stops the container, and the log says so"
 
 echo "== restore, then back up to the same bucket under another folder"
 BOTH="$PREFIX-both"

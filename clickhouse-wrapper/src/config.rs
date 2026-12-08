@@ -7,7 +7,7 @@
 //! at all. With replication on, the wrapper runs queries of its own
 //! (replication.rs) and reads the user and password for them.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use common::ConfigExt;
 use std::path::PathBuf;
 
@@ -124,9 +124,29 @@ pub struct BackupConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreConfig {
     pub location: S3Location,
-    /// The backup to restore, as the source logged it: `<chain>/<backup>`.
-    pub backup: String,
+    pub target: RestoreTarget,
     pub credentials: Credentials,
+}
+
+/// Which backup a restore reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreTarget {
+    /// One by name, as the source logged it: `<chain>/<backup>`.
+    Backup(String),
+    /// The newest one taken at or before a moment. `stamp` is that moment
+    /// written the way backups are named.
+    Time { asked: String, stamp: String },
+}
+
+impl RestoreTarget {
+    /// What the service was asked for, as the variable gave it. The marker
+    /// on the volume records it.
+    pub fn asked(&self) -> &str {
+        match self {
+            Self::Backup(name) => name,
+            Self::Time { asked, .. } => asked,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,16 +311,84 @@ pub fn restore_from(get: &impl Fn(&str) -> Option<String>) -> Result<Option<Rest
     let Some(location) = s3_location(get, "CLICKHOUSE_RESTORE_FROM_")? else {
         return Ok(None);
     };
-    let backup = get("CLICKHOUSE_RESTORE_BACKUP").unwrap_or_default();
-    let backup = backup.trim().trim_matches('/');
-    if !is_bucket_path(backup) {
-        bail!("CLICKHOUSE_RESTORE_BACKUP must name the backup to restore, as <chain>/<backup>");
-    }
+    let value = |name: &str| {
+        get(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    // A name wins over a moment: it says exactly which backup.
+    let target = match (
+        value("CLICKHOUSE_RESTORE_BACKUP"),
+        value("CLICKHOUSE_RECOVERY_TARGET_TIME"),
+    ) {
+        (Some(backup), _) => {
+            let backup = backup.trim_matches('/');
+            if !is_bucket_path(backup) {
+                bail!("CLICKHOUSE_RESTORE_BACKUP must name the backup to restore, as <chain>/<backup>");
+            }
+            RestoreTarget::Backup(backup.to_string())
+        }
+        (None, Some(asked)) => RestoreTarget::Time {
+            stamp: target_stamp(&asked)?,
+            asked,
+        },
+        (None, None) => bail!(
+            "CLICKHOUSE_RESTORE_BACKUP must name the backup to restore, as <chain>/<backup>, \
+             or CLICKHOUSE_RECOVERY_TARGET_TIME the moment to restore to"
+        ),
+    };
     Ok(Some(RestoreConfig {
         location,
-        backup: backup.to_string(),
+        target,
         credentials: credentials(get)?,
     }))
+}
+
+/// `2026-12-08T01:30:00.000Z` as `20261208T013000Z`, the way backups are
+/// named. The moment must be in UTC (`Z`, `+00:00` or `+00`); a fraction of a
+/// second is dropped.
+pub fn target_stamp(raw: &str) -> Result<String> {
+    const SHAPE: &str = "CLICKHOUSE_RECOVERY_TARGET_TIME must be a UTC moment like 2026-12-08T01:30:00Z";
+    let moment = ["Z", "+00:00", "+00"]
+        .iter()
+        .find_map(|zone| raw.trim().strip_suffix(zone))
+        .with_context(|| SHAPE)?;
+    let moment = moment.split_once('.').map_or(moment, |(whole, fraction)| {
+        if fraction.bytes().all(|b| b.is_ascii_digit()) {
+            whole
+        } else {
+            moment
+        }
+    });
+    let bytes = moment.as_bytes();
+    let shaped = bytes.len() == 19
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            10 => *b == b'T' || *b == b' ',
+            13 | 16 => *b == b':',
+            _ => b.is_ascii_digit(),
+        });
+    if !shaped {
+        bail!(SHAPE);
+    }
+    let number = |from: usize, to: usize| moment[from..to].parse::<u32>().unwrap_or(u32::MAX);
+    let in_range = (1..=12).contains(&number(5, 7))
+        && (1..=31).contains(&number(8, 10))
+        && number(11, 13) < 24
+        && number(14, 16) < 60
+        && number(17, 19) < 60;
+    if !in_range {
+        bail!(SHAPE);
+    }
+    Ok(format!(
+        "{}{}{}T{}{}{}Z",
+        &moment[0..4],
+        &moment[5..7],
+        &moment[8..10],
+        &moment[11..13],
+        &moment[14..16],
+        &moment[17..19]
+    ))
 }
 
 fn credentials(get: &impl Fn(&str) -> Option<String>) -> Result<Credentials> {
@@ -695,12 +783,69 @@ mod tests {
             "/20261207T233000Z/incr-20261208T003000Z",
         ));
         let restore = restore_from(&env(&pairs)).unwrap().unwrap();
-        assert_eq!(restore.backup, "20261207T233000Z/incr-20261208T003000Z");
+        assert_eq!(
+            restore.target,
+            RestoreTarget::Backup("20261207T233000Z/incr-20261208T003000Z".into())
+        );
+        // With a moment too, the name still decides.
+        pairs.push(("CLICKHOUSE_RECOVERY_TARGET_TIME", "2026-12-08T01:30:00Z"));
+        let restore = restore_from(&env(&pairs)).unwrap().unwrap();
+        assert_eq!(restore.target.asked(), "20261207T233000Z/incr-20261208T003000Z");
 
         for bad in ["a') TO x --", "../other", "a//b"] {
             let mut pairs = source.to_vec();
             pairs.push(("CLICKHOUSE_RESTORE_BACKUP", bad));
             assert!(restore_from(&env(&pairs)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_restore_takes_a_moment_instead_of_a_name() {
+        let mut pairs = vec![
+            ("CLICKHOUSE_PASSWORD", "pw"),
+            ("CLICKHOUSE_RESTORE_FROM_BUCKET", "my-bucket-abc123"),
+            ("CLICKHOUSE_RESTORE_FROM_KEY", "key"),
+            ("CLICKHOUSE_RESTORE_FROM_SECRET", "secret"),
+            ("CLICKHOUSE_RESTORE_FROM_ENDPOINT", "https://t3.storageapi.dev"),
+            // The platform mirrors the source's variables; the region is not read.
+            ("CLICKHOUSE_RESTORE_FROM_REGION", "auto"),
+            ("CLICKHOUSE_RECOVERY_TARGET_TIME", " 2026-12-08T01:30:00.000Z "),
+        ];
+        let restore = restore_from(&env(&pairs)).unwrap().unwrap();
+        assert_eq!(
+            restore.target,
+            RestoreTarget::Time {
+                asked: "2026-12-08T01:30:00.000Z".into(),
+                stamp: "20261208T013000Z".into(),
+            }
+        );
+        pairs.pop();
+        pairs.push(("CLICKHOUSE_RECOVERY_TARGET_TIME", "yesterday"));
+        assert!(restore_from(&env(&pairs)).is_err());
+    }
+
+    #[test]
+    fn a_moment_is_utc_and_becomes_a_stamp() {
+        for (raw, stamp) in [
+            ("2026-12-08T01:30:00.000Z", "20261208T013000Z"),
+            ("2026-12-08T01:30:00Z", "20261208T013000Z"),
+            ("2026-12-08 01:30:00+00", "20261208T013000Z"),
+            ("2026-12-08T23:59:59.123456+00:00", "20261208T235959Z"),
+        ] {
+            assert_eq!(target_stamp(raw).unwrap(), stamp, "{raw}");
+        }
+        for bad in [
+            "",
+            "2026-12-08",
+            "2026-12-08T01:30:00",
+            "2026-12-08T01:30:00-03:00",
+            "2026-13-08T01:30:00Z",
+            "2026-12-08T24:00:00Z",
+            "2026-12-08T01:30:00.xZ",
+            "20261208T013000Z",
+            "2026-12-08T01:30:00Z'; DROP",
+        ] {
+            assert!(target_stamp(bad).is_err(), "{bad:?}");
         }
     }
 
