@@ -73,7 +73,8 @@
         "credentials": {
           "user": "CLICKHOUSE_USER",
           "password": "CLICKHOUSE_PASSWORD",
-          "database": "CLICKHOUSE_DB"
+          "database": "CLICKHOUSE_DB",
+          "passwordReset": "redeploy"
         },
         "backup": {
           "templateCode": "kkLr9X",
