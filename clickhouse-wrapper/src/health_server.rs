@@ -3,6 +3,9 @@
 //! - `GET /health`: 200 once the final server answers, 503 before.
 //! - `GET /role`: 200 `{"role":"primary"}` on a server that takes writes.
 //!   ClickHouse has no single primary, so every healthy member answers 200.
+//! - `POST /tls/sign`: on the first replica of a cluster only, a certificate
+//!   for another replica's key, signed by the cluster's CA (tls.rs). Asked
+//!   with the cluster's token; 404 everywhere else.
 //!
 //! "The final server" matters on first boot: the upstream entrypoint starts a
 //! temporary server on loopback to create the database and run init scripts,
@@ -12,8 +15,15 @@
 //! for the final start).
 
 use crate::replication::ReplicationState;
+use crate::tls::{SignError, SignRequest, Signer, SIGN_PATH};
 use anyhow::{Context, Result};
-use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
@@ -31,6 +41,8 @@ pub struct AppState {
     /// A Keeper node: healthy when Keeper says it is part of an ensemble
     /// with a leader.
     keeper: bool,
+    /// `Some` on the first replica of a cluster.
+    signer: Option<Arc<Signer>>,
 }
 
 impl AppState {
@@ -47,7 +59,12 @@ impl AppState {
                 .expect("a plain HTTP client always builds"),
             replication,
             keeper: false,
+            signer: None,
         }
+    }
+
+    pub fn with_signer(self, signer: Option<Arc<Signer>>) -> Self {
+        Self { signer, ..self }
     }
 
     pub fn keeper() -> Self {
@@ -115,10 +132,35 @@ async fn role(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+/// The body is read as text and parsed only for a caller that showed the
+/// token: nobody else gets this node to parse anything.
+async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+    let Some(signer) = state.signer.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let shown = headers.get(AUTHORIZATION).and_then(|value| value.to_str().ok());
+    if !signer.authorized(shown) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(request) = serde_json::from_str::<SignRequest>(&body) else {
+        return (StatusCode::BAD_REQUEST, "not a signing request").into_response();
+    };
+    match tokio::task::spawn_blocking(move || signer.sign(&request)).await {
+        Ok(Ok(signed)) => Json(signed).into_response(),
+        Ok(Err(SignError::Refused(reason))) => (StatusCode::BAD_REQUEST, reason).into_response(),
+        Ok(Err(SignError::Failed(e))) => {
+            error!(error = %format!("{e:#}"), "could not sign a replica's certificate");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/role", get(role))
+        .route(SIGN_PATH, post(sign))
         .with_state(state)
 }
 
@@ -157,6 +199,34 @@ mod tests {
         assert!(!is_final_server(b"/bin/bash\0/entrypoint.sh\0"));
         assert!(!is_final_server(b"clickhouse\0su\x00101:101\0clickhouse-server\0"));
         assert!(!is_final_server(b""));
+    }
+
+    async fn post_sign(state: Arc<AppState>, bearer: Option<&str>, body: &str) -> StatusCode {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let mut request = reqwest::Client::new()
+            .post(format!("http://{addr}{SIGN_PATH}"))
+            .body(body.to_string());
+        if let Some(token) = bearer {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn signing_is_absent_without_a_signer_and_closed_without_the_token() {
+        let alone = Arc::new(AppState::new(1, None));
+        assert_eq!(post_sign(alone, Some("token"), "{}").await, StatusCode::NOT_FOUND);
+
+        let signer = Arc::new(Signer::new(std::path::Path::new("/nowhere"), 820, "token".into()));
+        let first = || Arc::new(AppState::new(1, None).with_signer(Some(signer.clone())));
+        assert_eq!(post_sign(first(), None, "{}").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(post_sign(first(), Some("other"), "{}").await, StatusCode::UNAUTHORIZED);
+        // With the token, what is not a request is refused before `openssl` runs.
+        assert_eq!(post_sign(first(), Some("token"), "{}").await, StatusCode::BAD_REQUEST);
+        let bad = r#"{"csr":"x","hostnames":["localhost"]}"#;
+        assert_eq!(post_sign(first(), Some("token"), bad).await, StatusCode::BAD_REQUEST);
     }
 
     async fn get_status(state: Arc<AppState>, path: &str) -> (StatusCode, String) {

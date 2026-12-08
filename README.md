@@ -48,7 +48,8 @@ clickhouse-client --secure --host "$RAILWAY_TCP_PROXY_DOMAIN" --port "$RAILWAY_T
 ```
 
 The CA is not in any public trust store: pass `ca.crt` to the client, or accept the certificate unverified
-(`--accept-invalid-certificate`), which still encrypts the connection.
+(`--accept-invalid-certificate`), which still encrypts the connection. In a cluster the first replica's CA signs
+for every replica: see "One CA for the cluster".
 
 ## Health
 
@@ -65,7 +66,7 @@ replicas, three Keeper nodes and the edge. All of them run this image.
 | Service | Variables | |
 |---|---|---|
 | Replica | `CLICKHOUSE_REPLICATION_ENABLED=true`, `CLICKHOUSE_KEEPER_HOSTS` (`host:9181,...`), `CLICKHOUSE_INTERSERVER_PASSWORD` (required; the template generates it on `Keeper-1`, since a generated variable is skipped on a service that already exists), `CLICKHOUSE_KEEPER_PASSWORD` (the secret the replicas authenticate to Keeper with, generated the same way; without it Keeper is open) | Every replica holds all the data and takes reads and writes. One shard |
-| Added replica | the same, plus `CLICKHOUSE_REPLICA_JOIN_ONLY=true` | Joins the databases the first replica registered; never registers one itself |
+| Added replica | the same, plus `CLICKHOUSE_REPLICA_JOIN_ONLY=true` and `CLICKHOUSE_CA_HOST` (the first replica's private domain) | Joins the databases the first replica registered; never registers one itself. Its certificate is signed by the first replica's CA |
 | Keeper | `CLICKHOUSE_MODE=keeper`, `KEEPER_RAFT_HOSTS` (the same hostnames in the same order on every node) | Client port 9181, Raft 9234, `/health` on 8080. A node's Raft id is its position in the list |
 | Edge | `CLICKHOUSE_MODE=edge`, `CLICKHOUSE_NODES` (replica hostnames) | 8123, 9000, 8443 and 9440 passed through to the first healthy replica; stats on 8404 |
 
@@ -92,6 +93,31 @@ standalone service does) is the same thing backwards, at the next start:
   are not here if they had not arrived. Stop writing, and wait for `/health` to answer 200, before you turn it off.
 - To turn replication on again the Keeper nodes must be new ones. With the old Keeper data the server refuses to
   start ("Found existing ZooKeeper path ... Table will not be converted"), and nothing is lost.
+
+### One CA for the cluster
+
+The first replica keeps the CA on its volume, the one it had as a standalone service, and signs for the others. A
+client that trusts that one `ca.crt` verifies TLS on every replica, and through the edge whichever replica it is on.
+
+- The first replica (replication on, no `CLICKHOUSE_REPLICA_JOIN_ONLY`) answers `POST /tls/sign` on the health
+  port. The body is `{"csr": "<PEM>", "hostnames": [...]}`, the answer the signed certificate and the CA
+  certificate. Only the public key of the request is used: the names come from `hostnames`, which must be
+  hostnames, and the certificate is a server certificate, never a CA. The CA key never leaves the volume. A
+  standalone server and the other replicas answer 404.
+- The request carries `Authorization: Bearer <token>`, where the token is the SHA-256 of
+  `railway-clickhouse-ca:` followed by `CLICKHOUSE_INTERSERVER_PASSWORD`. Without it the answer is 401. No new
+  secret: whoever holds the interserver secret can already fetch every part of every table from a replica, so a
+  certificate for the cluster gives them nothing more, and the secret itself is never sent to the health port.
+- A replica with `CLICKHOUSE_CA_HOST` creates its own key, asks that host at start, checks that the answer is for
+  its key and verifies against the CA that came with it, and stores `server.crt`, `server.key` and
+  `cluster-ca.crt` on its volume. It asks again only when the certificate is due (30 days before expiry, or other
+  hostnames).
+- It never waits for the first replica. When that one does not answer (it is down, or all of them are starting at
+  once) the replica starts with what its volume has: the certificate the cluster signed earlier, or, on a first
+  start, one from a CA of its own, as before. It then keeps asking in the background, and the server picks the new
+  files up by itself within seconds, with no restart (seen on 26.8).
+- Not covered: a replica notices that the first replica's CA was replaced (its volume was lost) only when its own
+  certificate is next due. Wipe `railway-tls/` on the replica and restart it to ask sooner.
 
 A replica reports unhealthy while it is joining or more than `CLICKHOUSE_MAX_REPLICA_DELAY` seconds (default 60)
 behind, so the edge does not send it clients. The edge keeps every client on one replica and moves to the next
@@ -189,8 +215,7 @@ that server as the first replica of a cluster.
   the private network of the environment: the list of names at the root of Keeper and creating nodes there, the
   `mntr` and `ruok` commands, and the Raft port 9234. A cluster created before the secret existed keeps its old
   nodes open.
-- One certificate authority for the cluster. Each replica has its own, so a client that verifies TLS through the
-  edge has to trust all of them.
+- A replica follows a replaced cluster CA only when its certificate is next due (see "One CA for the cluster").
 - Changing the number of Keeper nodes.
 - Recovery when every Keeper volume is lost.
 - Deleting old backups from the bucket, and a replica that takes over the backups when the first one is down.

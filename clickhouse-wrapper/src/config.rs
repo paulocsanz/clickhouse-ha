@@ -167,6 +167,9 @@ pub struct ReplicationConfig {
     /// A replica that only joins databases already registered in Keeper. The
     /// one node without it (the root) registers them.
     pub join_only: bool,
+    /// The first replica, which signs the certificates of the others
+    /// (tls.rs). Unset, a replica keeps a CA of its own.
+    pub ca_host: Option<String>,
     /// `CLICKHOUSE_DB`: created as a replicated database.
     pub database: Option<String>,
     /// Seconds of replication delay above which the node reports unhealthy.
@@ -514,6 +517,14 @@ fn keeper_password(raw: Option<String>) -> Result<Option<String>> {
     }
 }
 
+/// The host ends up in a URL.
+fn ca_host(raw: Option<String>) -> Result<Option<String>> {
+    match raw {
+        Some(host) if !is_hostname(&host) => bail!("CLICKHOUSE_CA_HOST must be a hostname"),
+        other => Ok(other),
+    }
+}
+
 fn replication_from_env() -> Result<ReplicationConfig> {
     let keeper_hosts = keeper_hosts(&String::env_or("CLICKHOUSE_KEEPER_HOSTS", ""))?;
     if keeper_hosts.is_empty() {
@@ -536,6 +547,7 @@ fn replication_from_env() -> Result<ReplicationConfig> {
         interserver_password,
         keeper_password: keeper_password(non_empty("CLICKHOUSE_KEEPER_PASSWORD"))?,
         join_only: bool::env_bool("CLICKHOUSE_REPLICA_JOIN_ONLY", false),
+        ca_host: ca_host(non_empty("CLICKHOUSE_CA_HOST"))?,
         database: non_empty("CLICKHOUSE_DB"),
         max_delay_secs: u64::env_parse("CLICKHOUSE_MAX_REPLICA_DELAY", 60),
         user: non_empty("CLICKHOUSE_USER").unwrap_or_else(|| "default".to_string()),
@@ -903,6 +915,7 @@ mod tests {
             interserver_password: "isp".into(),
             keeper_password: None,
             join_only,
+            ca_host: None,
             database: None,
             max_delay_secs: 60,
             user: "default".into(),

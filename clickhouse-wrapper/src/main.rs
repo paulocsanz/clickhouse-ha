@@ -7,7 +7,8 @@
 //!   1. Anything that is not a server start (`clickhouse-client`, a shell)
 //!      goes straight to the upstream entrypoint, untouched.
 //!   2. Read the configuration; refuse to boot without a password.
-//!   3. Make sure the TLS certificate is on the volume (tls.rs).
+//!   3. Make sure the TLS certificate is on the volume (tls.rs). In a
+//!      cluster the first replica's CA signs for every replica.
 //!   4. Write the server drop-in: console JSON logs, TLS listeners
 //!      (server_config.rs).
 //!   5. With replication on, declare the databases on the volume replicated
@@ -79,9 +80,34 @@ async fn main() -> Result<()> {
 async fn run_server(args: &[String]) -> Result<()> {
     let config = Config::from_env()?;
 
-    let tls_files = match &config.tls {
-        Some(tls) => Some(tls::ensure(&config.data_dir, tls)?),
-        None => None,
+    // One CA for a cluster: the first replica (the one that registers the
+    // databases) signs, the others ask it. The token both sides show is made
+    // from the secret only the replicas hold.
+    let cluster_token = match (&config.tls, &config.replication) {
+        (Some(_), Some(replication)) => Some(tls::signing_token(&replication.interserver_password)?),
+        _ => None,
+    };
+    let (first, asks) = match (&config.replication, cluster_token) {
+        (Some(replication), Some(token)) if !replication.join_only => (Some(token), None),
+        (Some(replication), Some(token)) => (
+            None,
+            replication.ca_host.clone().map(|host| tls::ClusterCa {
+                host,
+                port: config.health_port,
+                token,
+            }),
+        ),
+        _ => (None, None),
+    };
+    let mut waits_for_the_first = false;
+    let tls_files = match (&config.tls, &asks) {
+        (Some(tls), Some(cluster)) => {
+            let (files, signed) = tls::ensure_member(&config.data_dir, tls, cluster).await?;
+            waits_for_the_first = !signed;
+            Some(files)
+        }
+        (Some(tls), None) => Some(tls::ensure(&config.data_dir, tls)?),
+        (None, _) => None,
     };
     // Only the node that registers databases converts them: on a join-only
     // replica a converted database would have nobody to register it.
@@ -103,8 +129,25 @@ async fn run_server(args: &[String]) -> Result<()> {
         .replication
         .as_ref()
         .map(|_| Arc::new(ReplicationState::default()));
-    let state = Arc::new(AppState::new(config.http_port, replication_state.clone()));
+    let signer = config.tls.as_ref().zip(first).map(|(tls, token)| {
+        Arc::new(tls::Signer::new(&config.data_dir, tls.cert_days, token))
+    });
+    let state = Arc::new(
+        AppState::new(config.http_port, replication_state.clone()).with_signer(signer),
+    );
     tokio::spawn(health_server::run_forever(config.health_port, state.clone()));
+    if let (true, Some(tls), Some(cluster)) = (waits_for_the_first, &config.tls, asks) {
+        tokio::spawn(tls::keep_asking(
+            config.data_dir.clone(),
+            tls.clone(),
+            cluster,
+            |files| {
+                if let Err(e) = server_config::write_client(files) {
+                    error!(error = %format!("{e:#}"), "could not point the client at the cluster's CA");
+                }
+            },
+        ));
+    }
 
     if backup::restore_if_asked(&config, args, &state).await? {
         // The restore ran next to a Keeper of its own, so a table that was

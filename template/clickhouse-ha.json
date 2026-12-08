@@ -197,6 +197,9 @@
         },
         "CLICKHOUSE_REPLICA_JOIN_ONLY": {
           "defaultValue": "true"
+        },
+        "CLICKHOUSE_CA_HOST": {
+          "defaultValue": "${{ClickHouse-1.RAILWAY_PRIVATE_DOMAIN}}"
         }
       },
       "volumeMounts": {

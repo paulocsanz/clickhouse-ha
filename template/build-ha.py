@@ -75,6 +75,8 @@ replica_variables.update({
     "CLICKHOUSE_NATIVE_URL": var(kept["CLICKHOUSE_NATIVE_URL"]),
     # Only the first replica registers databases in Keeper; the others join them.
     "CLICKHOUSE_REPLICA_JOIN_ONLY": var("true"),
+    # One CA for the cluster: the first replica signs this one's certificate.
+    "CLICKHOUSE_CA_HOST": var(domain(ROOT)),
 })
 
 

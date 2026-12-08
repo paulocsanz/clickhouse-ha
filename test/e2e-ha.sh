@@ -67,6 +67,10 @@ keeper() { # keeper <name>
 	run "$1" -e CLICKHOUSE_MODE=keeper -e "KEEPER_RAFT_HOSTS=$KEEPERS"
 }
 
+member() { # member <name>: a replica other than the first, the way the template declares one
+	replica "$1" -e CLICKHOUSE_REPLICA_JOIN_ONLY=true -e "CLICKHOUSE_CA_HOST=$S1"
+}
+
 replica() { # replica <name> [docker run args...]: a server with replication on
 	local name=$1
 	shift
@@ -109,6 +113,28 @@ count_is() { # count_is <container> <table> <expected>
 	[ "$(query "$1" "SELECT count() FROM $2" 2>/dev/null)" = "$3" ]
 }
 
+TLS_DIR=/var/lib/clickhouse/railway-tls
+
+fingerprint() { # fingerprint <container> <file in the TLS directory>
+	docker exec "$1" openssl x509 -in "$TLS_DIR/$2" -noout -fingerprint -sha256
+}
+
+served_verifies() { # served_verifies <from> <its CA file> <host> <port>: what <host> serves, checked against that CA and its own name
+	docker exec "$1" bash -c "openssl s_client -connect $3:$4 -servername $3 -verify_hostname $3 \
+		-CAfile $TLS_DIR/$2 -verify_return_error </dev/null 2>&1 | grep -q 'Verify return code: 0 (ok)'"
+}
+
+sign_status() { # sign_status <body> [wget args...]: what the first replica answers the second on its signing endpoint
+	local body=$1
+	shift
+	docker exec "$S2" wget -qO /dev/null -S --post-data "$body" "$@" "http://$S1:8080/tls/sign" 2>&1 |
+		awk '/^  HTTP\//{code=$2} END{print code}'
+}
+
+started_at() { # started_at <container>: when its server started, to tell a restart
+	query "$1" "SELECT toUnixTimestamp(now()) - uptime()"
+}
+
 engine_of() { # engine_of <container> <database> <table>
 	query "$1" "SELECT engine FROM system.tables WHERE database = '$2' AND name = '$3'"
 }
@@ -137,6 +163,8 @@ query "$S1" "INSERT INTO app.local_only VALUES (1)"
 query "$S1" "CREATE TABLE default.d (x UInt8) ENGINE = MergeTree ORDER BY x"
 query "$S1" "INSERT INTO default.d VALUES (1), (2)"
 is "tables start unreplicated" "$(engine_of "$S1" app events)" "MergeTree"
+STANDALONE_CA=$(fingerprint "$S1" ca.crt)
+is "a standalone answers no signing request" "$(docker exec "$S1" wget -qO /dev/null -S --post-data '{}' http://127.0.0.1:8080/tls/sign 2>&1 | awk '/^  HTTP\//{code=$2} END{print code}')" "404"
 docker stop -t 60 "$S1" >/dev/null
 docker rm "$S1" >/dev/null
 
@@ -157,7 +185,7 @@ docker exec "$S1" stat -c '%a %U' /etc/clickhouse-server/config.d/railway.xml | 
 	fail "the drop-in with the cluster credentials is not world-readable"
 
 echo "== a second replica joins"
-replica "$S2" -e CLICKHOUSE_REPLICA_JOIN_ONLY=true
+member "$S2"
 check "/health answers 200" wait_healthy "$S2"
 check "it has every row of the MergeTree table" eventually 60 count_is "$S2" app.events 100000
 check "and of the ReplacingMergeTree table" eventually 30 count_is "$S2" app.latest 10
@@ -190,6 +218,41 @@ grep -q 'databases' <<<"$(keeper_client 'ls /clickhouse' --identity clickhouse:e
 is "a snapshot cannot be asked for without a session" \
 	"$(docker exec "$K1" bash -c 'exec 3<>/dev/tcp/127.0.0.1/9181; printf csnp >&3; cat <&3')" ""
 
+echo "== one CA for the cluster: the first replica signs for the others"
+CA=$(fingerprint "$S1" ca.crt)
+is "the first replica kept the CA it had as a standalone" "$CA" "$STANDALONE_CA"
+is "the second holds that CA as the cluster's" "$(fingerprint "$S2" cluster-ca.crt)" "$CA"
+check "and never made a CA of its own" docker exec "$S2" bash -c "! test -e $TLS_DIR/ca.key && ! test -e $TLS_DIR/ca.crt"
+docker exec "$S2" cat "$TLS_DIR/server.crt" | docker exec -i "$S1" openssl verify -CAfile "$TLS_DIR/ca.crt" 2>&1 | grep -q ': OK$' &&
+	pass "its certificate verifies against the first replica's CA" ||
+	fail "its certificate verifies against the first replica's CA"
+check "what it serves over HTTPS verifies against that CA" served_verifies "$S1" ca.crt "$S2" 8443
+check "and on the native TLS port" served_verifies "$S1" ca.crt "$S2" 9440
+check "its own client trusts it over TLS" \
+	docker exec "$S2" clickhouse-client --host "$S2" --port 9440 --secure --user default --password "$PASSWORD" --query "SELECT 1"
+TOKEN=$(printf 'railway-clickhouse-ca:e2e-interserver' | openssl dgst -sha256 -r | cut -d' ' -f1)
+is "a signing request with no secret is refused" "$(sign_status '{}')" "401"
+is "and so is one with a wrong secret" "$(sign_status '{}' --header 'Authorization: Bearer wrong')" "401"
+is "the secret between the replicas is not the token itself" "$(sign_status '{}' --header 'Authorization: Bearer e2e-interserver')" "401"
+is "with the token, what is not a request is refused" "$(sign_status '{"csr":"x","hostnames":["a b"]}' --header "Authorization: Bearer $TOKEN")" "400"
+is "a replica other than the first signs nothing" "$(docker exec "$S1" wget -qO /dev/null -S --post-data '{}' --header "Authorization: Bearer $TOKEN" "http://$S2:8080/tls/sign" 2>&1 | awk '/^  HTTP\//{code=$2} END{print code}')" "404"
+signed=$(
+	docker exec -i -e "TOKEN=$TOKEN" -e "FIRST=$S1" "$S2" bash -s <<'ASK'
+cd "$(mktemp -d)" || exit 1
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key -out csr -subj /CN=probe 2>/dev/null
+printf '{"csr":"%s","hostnames":["probe.internal"]}' "$(sed ':a;N;$!ba;s/\n/\\n/g' csr)" >body
+wget -qO- --header "Authorization: Bearer $TOKEN" --post-file body "http://$FIRST:8080/tls/sign"
+ASK
+)
+grep -q 'BEGIN CERTIFICATE' <<<"$signed" && ! grep -q 'PRIVATE KEY' <<<"$signed" &&
+	pass "with the token it answers a certificate and the CA, and no key" ||
+	fail "with the token it answers a certificate and the CA, and no key"
+S2_CERT=$(fingerprint "$S2" server.crt)
+docker restart -t 60 "$S2" >/dev/null
+check "the second replica restarts healthy" wait_healthy "$S2"
+is "with the certificate it had" "$(fingerprint "$S2" server.crt)" "$S2_CERT"
+check "which still verifies against the first replica's CA" served_verifies "$S1" ca.crt "$S2" 8443
+
 echo "== edge"
 run "$EDGE" -e CLICKHOUSE_MODE=edge -e "CLICKHOUSE_NODES=$S1,$S2"
 check "the stats page answers" eventually 30 docker exec "$EDGE" wget -qO- http://127.0.0.1:8404/stats
@@ -210,9 +273,12 @@ check "the edge moves to the other replica" eventually 30 \
 	bash -c "[ \"\$(docker exec $S2 wget -qO- --header 'X-ClickHouse-Key: $PASSWORD' --post-data \"SELECT getMacro('replica')\" http://$EDGE:8123/)\" = id-$S2 ]"
 through_edge "INSERT INTO app.events SELECT number + 2000000, 'while-s1-down' FROM numbers(5)" >/dev/null
 is "writes go on" "$(query "$S2" "SELECT count() FROM app.events")" "100012"
+check "TLS through the edge verifies against the same CA on the other replica" \
+	docker exec "$S2" wget -qO- --ca-certificate="$TLS_DIR/cluster-ca.crt" "https://$EDGE:8443/ping"
 docker start "$S1" >/dev/null
 check "it comes back healthy" wait_healthy "$S1"
 check "and catches up" eventually 30 count_is "$S1" app.events 100012
+is "its CA is the same after the restart" "$(fingerprint "$S1" ca.crt)" "$CA"
 is "the second start converted nothing more" "$(docker logs "$S1" 2>&1 | grep -c 'database declared replicated')" "2"
 
 echo "== a keeper node dies"
@@ -223,13 +289,38 @@ docker start "$K3" >/dev/null
 check "it rejoins" wait_healthy "$K3" 60
 
 echo "== a third replica is added later"
-replica "$S3" -e CLICKHOUSE_REPLICA_JOIN_ONLY=true
+member "$S3"
 check "/health answers 200" wait_healthy "$S3"
 check "it has every row" eventually 60 count_is "$S3" app.events 100015
 is "the three are one cluster" "$(query "$S3" "SELECT count() FROM system.clusters WHERE cluster = 'app'")" "3"
 
 S2_LOG=$(docker logs "$S2" 2>&1)
 is "the edge's probes leave no error in a replica's log" "$(grep -c 'Broken pipe' <<<"$S2_LOG" || true)" "0"
+
+echo "== a replica that starts while the first is down"
+S4="$PREFIX-s4"
+docker stop -t 60 "$S1" >/dev/null
+member "$S4"
+check "it is healthy all the same" wait_healthy "$S4"
+check "with a CA of its own for the time being" docker exec "$S4" test -e "$TLS_DIR/ca.key"
+served_verifies "$S2" cluster-ca.crt "$S4" 8443 &&
+	fail "what it serves does not verify against the cluster's CA yet" ||
+	pass "what it serves does not verify against the cluster's CA yet"
+S4_STARTED=$(started_at "$S4")
+docker start "$S1" >/dev/null
+check "the first replica comes back" wait_healthy "$S1"
+check "it then serves a certificate the first replica signed" eventually 150 served_verifies "$S1" ca.crt "$S4" 8443
+check "on the native TLS port too" eventually 15 served_verifies "$S1" ca.crt "$S4" 9440
+is "the CA it holds as the cluster's is the first replica's" "$(fingerprint "$S4" cluster-ca.crt)" "$CA"
+[ "$(($(started_at "$S4") - S4_STARTED))" -le 2 ] &&
+	pass "its server was not restarted for it" || fail "its server was not restarted for it"
+check "its own client trusts the new certificate" \
+	docker exec "$S4" clickhouse-client --host "$S4" --port 9440 --secure --user default --password "$PASSWORD" --query "SELECT 1"
+S4_LOG=$(docker logs "$S4" 2>&1)
+[ "$(grep -c '"logger":"CertificateReloader","message":"Reloaded certificate' <<<"$S4_LOG")" -ge 2 ] &&
+	pass "the server reloaded the certificate by itself" || fail "the server reloaded the certificate by itself"
+is "with no error from the reloader" "$(grep '"level":"error"' <<<"$S4_LOG" | grep -c 'CertificateReloader' || true)" "0"
+docker rm -f "$S4" >/dev/null
 
 echo "== replication without a password between the replicas"
 run "$PREFIX-open" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_REPLICATION_ENABLED=true \
@@ -268,7 +359,7 @@ for k in "$K1" "$K2" "$K3"; do check "$k: /health answers 200" wait_healthy "$k"
 replica "$S1"
 check "the first replica is healthy" wait_healthy "$S1"
 is "its tables are replicated again" "$(engine_of "$S1" app events),$(engine_of "$S1" app plain_again)" "ReplicatedMergeTree,ReplicatedMergeTree"
-replica "$S2" -e CLICKHOUSE_REPLICA_JOIN_ONLY=true
+member "$S2"
 check "a new replica is healthy" wait_healthy "$S2"
 check "and has every row, the standalone ones included" eventually 60 count_is "$S2" app.events 100020
 
@@ -279,7 +370,7 @@ docker volume ls -q --filter "label=$LABEL" | xargs -r docker volume rm >/dev/nu
 keeper "$K1"
 keeper "$K2"
 keeper "$K3"
-replica "$S2" -e CLICKHOUSE_REPLICA_JOIN_ONLY=true
+member "$S2"
 replica "$S1"
 check "the registering node is healthy" wait_healthy "$S1"
 check "the join-only node is healthy" wait_healthy "$S2"
@@ -287,6 +378,7 @@ is "both hold the database, replicated" "$(for s in "$S1" "$S2"; do query "$s" "
 query "$S2" "CREATE TABLE app.t (x UInt8) ENGINE = ReplicatedMergeTree ORDER BY x" >/dev/null
 query "$S2" "INSERT INTO app.t VALUES (1), (2), (3)"
 check "rows written on one reach the other" eventually 30 count_is "$S1" app.t 3
+check "the join-only node ends with a certificate the first signed" eventually 150 served_verifies "$S1" ca.crt "$S2" 8443
 
 echo
 if [ "$FAILURES" -eq 0 ]; then

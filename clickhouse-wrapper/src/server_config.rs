@@ -194,9 +194,15 @@ pub fn write(config: &Config, tls: Option<&TlsFiles>) -> Result<()> {
         }
     }
     if let Some(tls) = tls {
-        write_to(Path::new(CLIENT_CONFIG_D), &render_client(tls))?;
+        write_client(tls)?;
     }
     Ok(())
+}
+
+/// Point `clickhouse-client` in this container at the CA that signed the
+/// server's certificate.
+pub fn write_client(tls: &TlsFiles) -> Result<()> {
+    write_to(Path::new(CLIENT_CONFIG_D), &render_client(tls))
 }
 
 fn write_to(config_d: &Path, xml: &str) -> Result<()> {
@@ -279,6 +285,7 @@ mod tests {
             interserver_password: "a&b".into(),
             keeper_password: Some("k-secret".into()),
             join_only: false,
+            ca_host: None,
             database: Some("railway".into()),
             max_delay_secs: 60,
             user: "default".into(),
