@@ -181,7 +181,11 @@ impl Config {
                 ]
                 .into_iter()
                 // The edge's names, so a TLS connection through it matches.
-                .chain(list(&String::env_or("CLICKHOUSE_TLS_EXTRA_HOSTNAMES", "")).into_iter().map(Some))
+                .chain(
+                    list(&String::env_or("CLICKHOUSE_TLS_EXTRA_HOSTNAMES", ""))
+                        .into_iter()
+                        .map(Some),
+                )
                 .collect::<Vec<_>>(),
             ),
         });
@@ -203,21 +207,13 @@ impl Config {
                 None
             }
         };
-        let (backup, restore) = if replication.is_some() && (backup.is_some() || restore.is_some())
-        {
-            tracing::warn!(
-                "backup and restore are not supported with replication on yet: both are off"
-            );
-            (None, None)
-        } else {
-            (backup, restore)
-        };
+        let (backup, restore, refused) = on_a_replica(replication.as_ref(), backup, restore);
+        for reason in refused {
+            tracing::warn!("{reason}");
+        }
 
         Ok(Self {
-            data_dir: PathBuf::from(String::env_or(
-                "CLICKHOUSE_DATA_DIR",
-                "/var/lib/clickhouse",
-            )),
+            data_dir: PathBuf::from(String::env_or("CLICKHOUSE_DATA_DIR", "/var/lib/clickhouse")),
             config_d: PathBuf::from("/etc/clickhouse-server/config.d"),
             http_port: u16::env_parse("CLICKHOUSE_HTTP_PORT", 8123),
             health_port: u16::env_parse("HEALTH_PORT", 8080),
@@ -229,6 +225,39 @@ impl Config {
             restore,
         })
     }
+}
+
+/// What a replica keeps of the backup and restore settings, and why it
+/// dropped the rest.
+///
+/// One replica holds all the data, so one backs up for the cluster: the first
+/// one, which is also the service the bucket variables are set on. A restore
+/// is for a standalone service; a restored one that later becomes a cluster
+/// still carries its restore variables, and must ignore them.
+pub fn on_a_replica(
+    replication: Option<&ReplicationConfig>,
+    backup: Option<BackupConfig>,
+    restore: Option<RestoreConfig>,
+) -> (
+    Option<BackupConfig>,
+    Option<RestoreConfig>,
+    Vec<&'static str>,
+) {
+    let Some(replication) = replication else {
+        return (backup, restore, Vec::new());
+    };
+    let mut refused = Vec::new();
+    if restore.is_some() {
+        refused.push("a restore is for a standalone service: none is run with replication on");
+    }
+    let backup = match backup {
+        Some(_) if replication.join_only => {
+            refused.push("backups are taken by the first replica: this one takes none");
+            None
+        }
+        backup => backup,
+    };
+    (backup, None, refused)
 }
 
 /// `CLICKHOUSE_BACKUP_*`. `None` when no bucket is set.
@@ -560,7 +589,10 @@ mod tests {
 
     #[test]
     fn no_bucket_means_no_backup_and_no_restore() {
-        let get = env(&[("CLICKHOUSE_PASSWORD", "pw"), ("CLICKHOUSE_BACKUP_BUCKET", " ")]);
+        let get = env(&[
+            ("CLICKHOUSE_PASSWORD", "pw"),
+            ("CLICKHOUSE_BACKUP_BUCKET", " "),
+        ]);
         assert_eq!(backup_from(&get).unwrap(), None);
         assert_eq!(restore_from(&get).unwrap(), None);
     }
@@ -611,7 +643,10 @@ mod tests {
             ("CLICKHOUSE_BACKUP_SECRET", ""),
             ("CLICKHOUSE_BACKUP_ENDPOINT", ""),
             ("CLICKHOUSE_BACKUP_ENDPOINT", "t3.storageapi.dev"),
-            ("CLICKHOUSE_BACKUP_ENDPOINT", "https://t3.storageapi.dev/bucket"),
+            (
+                "CLICKHOUSE_BACKUP_ENDPOINT",
+                "https://t3.storageapi.dev/bucket",
+            ),
             ("CLICKHOUSE_BACKUP_BUCKET", "a/b"),
             ("CLICKHOUSE_BACKUP_PATH", "a/../b"),
             ("CLICKHOUSE_BACKUP_PATH", "a'b"),
@@ -634,7 +669,10 @@ mod tests {
             .collect();
         pairs.push(("CLICKHOUSE_BACKUP_ENDPOINT", "http://minio:9000"));
         let backup = backup_from(&env(&pairs)).unwrap().unwrap();
-        assert_eq!(backup.location.url(), "http://minio:9000/my-bucket-abc123/clickhouse/");
+        assert_eq!(
+            backup.location.url(),
+            "http://minio:9000/my-bucket-abc123/clickhouse/"
+        );
     }
 
     #[test]
@@ -644,12 +682,18 @@ mod tests {
             ("CLICKHOUSE_RESTORE_FROM_BUCKET", "my-bucket-abc123"),
             ("CLICKHOUSE_RESTORE_FROM_KEY", "key"),
             ("CLICKHOUSE_RESTORE_FROM_SECRET", "secret"),
-            ("CLICKHOUSE_RESTORE_FROM_ENDPOINT", "https://t3.storageapi.dev"),
+            (
+                "CLICKHOUSE_RESTORE_FROM_ENDPOINT",
+                "https://t3.storageapi.dev",
+            ),
         ];
         assert!(restore_from(&env(&source)).is_err());
 
         let mut pairs = source.to_vec();
-        pairs.push(("CLICKHOUSE_RESTORE_BACKUP", "/20261207T233000Z/incr-20261208T003000Z"));
+        pairs.push((
+            "CLICKHOUSE_RESTORE_BACKUP",
+            "/20261207T233000Z/incr-20261208T003000Z",
+        ));
         let restore = restore_from(&env(&pairs)).unwrap().unwrap();
         assert_eq!(restore.backup, "20261207T233000Z/incr-20261208T003000Z");
 
@@ -658,6 +702,49 @@ mod tests {
             pairs.push(("CLICKHOUSE_RESTORE_BACKUP", bad));
             assert!(restore_from(&env(&pairs)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn only_the_first_replica_backs_up_and_no_replica_restores() {
+        let backup = backup_from(&env(BUCKET)).unwrap();
+        let mut pairs = vec![("CLICKHOUSE_RESTORE_BACKUP", "c/full")];
+        pairs.extend(BUCKET.iter().map(|(k, v)| match *k {
+            "CLICKHOUSE_BACKUP_BUCKET" => ("CLICKHOUSE_RESTORE_FROM_BUCKET", *v),
+            "CLICKHOUSE_BACKUP_KEY" => ("CLICKHOUSE_RESTORE_FROM_KEY", *v),
+            "CLICKHOUSE_BACKUP_SECRET" => ("CLICKHOUSE_RESTORE_FROM_SECRET", *v),
+            "CLICKHOUSE_BACKUP_ENDPOINT" => ("CLICKHOUSE_RESTORE_FROM_ENDPOINT", *v),
+            _ => (*k, *v),
+        }));
+        let restore = restore_from(&env(&pairs)).unwrap();
+        assert!(backup.is_some() && restore.is_some());
+        let replica = |join_only| ReplicationConfig {
+            keeper_hosts: vec![("k1".into(), 9181)],
+            replica: "svc".into(),
+            interserver_host: "ch".into(),
+            interserver_password: "isp".into(),
+            join_only,
+            database: None,
+            max_delay_secs: 60,
+            user: "default".into(),
+            password: "pw".into(),
+        };
+
+        let (kept_backup, kept_restore, refused) =
+            on_a_replica(None, backup.clone(), restore.clone());
+        assert!(kept_backup.is_some() && kept_restore.is_some() && refused.is_empty());
+
+        let (kept_backup, kept_restore, refused) =
+            on_a_replica(Some(&replica(false)), backup.clone(), restore.clone());
+        assert!(kept_backup.is_some() && kept_restore.is_none());
+        assert_eq!(refused.len(), 1);
+
+        let (kept_backup, kept_restore, refused) =
+            on_a_replica(Some(&replica(true)), backup.clone(), None);
+        assert!(kept_backup.is_none() && kept_restore.is_none());
+        assert_eq!(refused.len(), 1);
+
+        let (_, _, refused) = on_a_replica(Some(&replica(true)), None, None);
+        assert!(refused.is_empty());
     }
 
     #[test]

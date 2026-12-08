@@ -111,19 +111,31 @@ when that one fails: replication is asynchronous, and a client spread across rep
 A full backup and its incrementals share a folder named after the time of the full
 (`20261207T233000Z/full`, `20261207T233000Z/incr-20261208T003000Z`). Each incremental holds what changed since the
 full of its folder, so a restore reads two backups at most. The backup has every database, view, dictionary, user,
-role, grant and SQL function; the server's own log tables are left out. Every backup logs `backup: started` and
-`backup: finished` (or `backup: failed`) with its name.
+role, grant and SQL function; the tables of the server itself (`system`, its logs) are left out. Every backup logs
+`backup: started` and `backup: finished` (or `backup: failed`) with its name. A bucket or folder the service was
+not backing up to before starts with a full backup.
 
-A restore is for a new service with an empty volume: set the `CLICKHOUSE_RESTORE_FROM_*` variables and the name of
-the backup. It runs once the server answers and logs `restore: finished` or `restore: failed`; a marker on the
-volume keeps a restart from running it again.
+In a cluster every replica holds all the data, so one backs up for all: the first replica, and only while it is
+not behind the others. The other replicas can carry the same variables; they log that they take no backup. A
+service that was backing up and becomes the first replica of a cluster goes on in the same folder.
+
+A restore is for a new standalone service with an empty volume: set the `CLICKHOUSE_RESTORE_FROM_*` variables and
+the name of the backup. It runs before the service starts for good and logs `restore: finished` or
+`restore: failed`; a marker on the volume keeps a restart from running it again. The backup of a cluster restores
+the same way: the tables come back with their plain engines (`ReplicatedMergeTree` as `MergeTree`) in plain
+databases, and the service can be made a cluster afterwards like any other. For that, the restore runs in a server
+of its own with a Keeper inside it; when it ends both are stopped and the service starts for good, so connections
+made during the restore are closed once. `/health` answers 200 during the restore, so a long one does not fail the
+deployment. An interrupted restore is not resumed.
 
 The bucket credentials go to a configuration file only the server reads, never into a query. A bucket the server
 cannot reach does not stop the database: the backup fails and is tried again. A restore that cannot be configured
 does stop it.
 
-Not covered: a server with replication on takes no backup and runs no restore (a replicated table cannot be
-restored into a server without Keeper); nothing deletes old backups from the bucket.
+Not covered: a restore into a service with replication on (it logs that none is run; restore into a standalone
+service, then add the replicas); a backup while the first replica is down, since no other replica takes over;
+what exists on another replica only, such as a user created there (users are not replicated); deleting old backups
+from the bucket.
 
 ## Build and test
 
@@ -146,7 +158,8 @@ test/e2e-backup.sh
 `CLICKHOUSE_VERSION` (build argument, default `26.8`) picks the upstream tag. The e2e builds the image and runs
 every scenario against real containers; it removes what it creates. `e2e-ha.sh` does the same for a cluster: Keeper,
 a standalone server with data turned into a replica, more replicas, the edge, and a node of each kind dying.
-`e2e-backup.sh` backs a server up to a MinIO bucket and restores other servers from it.
+`e2e-backup.sh` backs a server up to a MinIO bucket and restores other servers from it, then does the same with
+that server as the first replica of a cluster.
 
 ## Not done yet
 
@@ -155,7 +168,7 @@ a standalone server with data turned into a replica, more replicas, the edge, an
   edge has to trust all of them.
 - Changing the number of Keeper nodes.
 - Recovery when every Keeper volume is lost.
-- Backup and restore of a cluster, and deleting old backups from the bucket.
+- Deleting old backups from the bucket, and a replica that takes over the backups when the first one is down.
 - Live password rotation (`POST /credentials/rotate`).
 - Retention for the `system.*_log` tables. Upstream keeps most of them forever; their growth on a small volume has
   not been measured yet.

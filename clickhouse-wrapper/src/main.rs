@@ -16,8 +16,10 @@
 //!   6. With a bucket set, declare it to the server as a backup disk
 //!      (backup.rs).
 //!   7. Start the health server (/health, /role), 503 until the server answers.
-//!   8. Spawn the upstream entrypoint and supervise it. Once the server
-//!      answers, restore the backup asked for, then take backups on schedule.
+//!   8. With a restore asked for and not yet done on this volume, run it:
+//!      a server of its own that is stopped again (backup.rs).
+//!   9. Spawn the upstream entrypoint and supervise it. With a bucket to
+//!      back up to, take backups on schedule.
 
 mod backup;
 mod client;
@@ -103,12 +105,18 @@ async fn run_server(args: &[String]) -> Result<()> {
         .map(|_| Arc::new(ReplicationState::default()));
     let state = Arc::new(AppState::new(config.http_port, replication_state.clone()));
     tokio::spawn(health_server::run_forever(config.health_port, state.clone()));
+
+    if backup::restore_if_asked(&config, args, &state).await? {
+        // The restore ran next to a Keeper of its own, so a table that was
+        // replicated where the backup was taken came back replicated.
+        replication::revert_offline(&config.data_dir)?;
+    }
     if let (Some(replication), Some(replication_state)) = (&config.replication, replication_state) {
         let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state);
         tokio::spawn(reconciler.run_forever());
     }
 
-    if let Some(runner) = backup::Runner::new(&config) {
+    if let Some(runner) = backup::Runner::new(&config, state.clone()) {
         tokio::spawn(runner.run_forever());
     }
 

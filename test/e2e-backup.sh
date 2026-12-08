@@ -29,7 +29,7 @@ if [ -z "${IMAGE:-}" ]; then
 fi
 
 cleanup() {
-	docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f >/dev/null 2>&1 || true
+	docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -fv >/dev/null 2>&1 || true
 	docker volume ls -q --filter "label=$LABEL" | xargs -r docker volume rm >/dev/null 2>&1 || true
 	docker network ls -q --filter "label=$LABEL" | xargs -r docker network rm >/dev/null 2>&1 || true
 }
@@ -47,13 +47,17 @@ check() { # check <description> <command...>
 	shift
 	if "$@" >/dev/null 2>&1; then pass "$description"; else fail "$description"; fi
 }
+is() { # is <description> <actual> <expected>
+	if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (got '$2', want '$3')"; fi
+}
 
 start() { # start <name> [docker run args...]
 	local name=$1
 	shift
 	docker volume create --label "$LABEL" "$name-data" >/dev/null
-	docker run -d --label "$LABEL" --name "$name" --network "$NET" --ulimit nofile=262144:262144 \
-		-v "$name-data:/var/lib/clickhouse" -e "CLICKHOUSE_PASSWORD=$PASSWORD" \
+	docker run -d --label "$LABEL" --name "$name" --hostname "$name" --network "$NET" \
+		--ulimit nofile=262144:262144 -v "$name-data:/var/lib/clickhouse" \
+		-e "RAILWAY_PRIVATE_DOMAIN=$name" -e "CLICKHOUSE_PASSWORD=$PASSWORD" \
 		-e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -e CLICKHOUSE_TLS_ENABLED=false "$@" "$IMAGE" >/dev/null
 }
 
@@ -94,6 +98,57 @@ objects() { # objects <prefix>
 	docker run --rm --label "$LABEL" --network "$NET" \
 		-e "MC_HOST_m=http://$S3_KEY:$S3_SECRET@$MINIO:9000" quay.io/minio/mc:latest \
 		ls -r "m/$BUCKET/$1" 2>/dev/null | awk '{print $NF}'
+}
+
+# The name of the first incremental the container starts from now on, once
+# it is finished: it holds every row the container has at this moment.
+next_incremental() { # next_incremental <container>
+	local since name
+	sleep 1
+	since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	for _ in $(seq 1 90); do
+		name=$(logs --since "$since" "$1" | grep 'backup: started' | grep '"kind":"incremental"' | head -1 |
+			sed -E 's/.*"backup":"([^"]+)".*/\1/')
+		if [ -n "$name" ] && logs "$1" | grep 'backup: finished' | grep -q "\"backup\":\"$name\""; then
+			echo "$name"
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+eventually() { # eventually <seconds> <command...>
+	local seconds=$1
+	shift
+	for _ in $(seq 1 "$seconds"); do
+		"$@" >/dev/null 2>&1 && return 0
+		sleep 1
+	done
+	return 1
+}
+
+value_is() { # value_is <container> <sql> <expected>
+	[ "$(query "$1" "$2" 2>/dev/null)" = "$3" ]
+}
+
+engine_of() { # engine_of <container> <database> <table>
+	query "$1" "SELECT engine FROM system.tables WHERE database = '$2' AND name = '$3'"
+}
+
+database_engines() { # database_engines <container>: of the user's databases, by name
+	query "$1" "SELECT engine FROM system.databases WHERE name IN ('app', 'default', 'made_here') ORDER BY name" | paste -sd, -
+}
+
+keeper() { # keeper <name>: a Keeper of one node
+	docker volume create --label "$LABEL" "$1-data" >/dev/null
+	docker run -d --label "$LABEL" --name "$1" --hostname "$1" --network "$NET" \
+		-v "$1-data:/var/lib/clickhouse" -e CLICKHOUSE_MODE=keeper -e "KEEPER_RAFT_HOSTS=$1" \
+		-e "RAILWAY_PRIVATE_DOMAIN=$1" "$IMAGE" >/dev/null
+}
+
+replication_env() { # replication_env <keeper> <replica name>
+	echo "-e CLICKHOUSE_REPLICATION_ENABLED=true -e CLICKHOUSE_KEEPER_HOSTS=$1:9181 -e CLICKHOUSE_INTERSERVER_PASSWORD=e2e-interserver -e RAILWAY_SERVICE_ID=id-$2"
 }
 
 bucket_env() { # bucket_env <variable prefix> [secret]
@@ -174,8 +229,8 @@ echo "== restore into a new service"
 DST="$PREFIX-dst"
 # shellcheck disable=SC2046
 start "$DST" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RESTORE_BACKUP=$INCR"
-check "/health answers 200" wait_healthy "$DST"
 check "the restore finishes" wait_log "$DST" 'restore: finished'
+check "/health answers 200" wait_healthy "$DST"
 [ "$(query "$DST" "SELECT count() FROM app.t")" = "57000" ] && pass "every row of the backup is there" || fail "every row of the backup is there"
 [ "$(query "$DST" "SELECT sum(id) FROM app.t")" = "$(query "$SRC" "SELECT sum(id) FROM app.t")" ] && pass "the rows are the same" || fail "the rows are the same"
 [ "$(query "$DST" "SELECT n FROM app.v")" = "57000" ] && pass "the view is there" || fail "the view is there"
@@ -195,8 +250,8 @@ echo "== restore of the full backup"
 OLD="$PREFIX-old"
 # shellcheck disable=SC2046
 start "$OLD" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RESTORE_BACKUP=$FULL"
-check "/health answers 200" wait_healthy "$OLD"
 check "the restore finishes" wait_log "$OLD" 'restore: finished'
+check "/health answers 200" wait_healthy "$OLD"
 [ "$(query "$OLD" "SELECT count() FROM app.t")" = "50000" ] && pass "it has the rows of that moment" || fail "it has the rows of that moment"
 
 echo "== restore, then back up to the same bucket under another folder"
@@ -204,8 +259,8 @@ BOTH="$PREFIX-both"
 # shellcheck disable=SC2046
 start "$BOTH" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RESTORE_BACKUP=$FULL" \
 	$(bucket_env CLICKHOUSE_BACKUP_) -e CLICKHOUSE_BACKUP_PATH=/restored/ch/
-check "/health answers 200" wait_healthy "$BOTH"
 check "the restore finishes" wait_log "$BOTH" 'restore: finished'
+check "/health answers 200" wait_healthy "$BOTH"
 check "a full backup of the restored service follows" wait_log "$BOTH" 'backup: finished'
 [[ "$(logs "$BOTH" | grep -o 'restore: finished\|backup: started' | head -2 | tr '\n' ' ')" == "restore: finished backup: started " ]] &&
 	pass "the backup starts after the restore" || fail "the backup starts after the restore"
@@ -216,8 +271,8 @@ echo "== a backup that does not exist"
 MISSING="$PREFIX-missing"
 # shellcheck disable=SC2046
 start "$MISSING" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e CLICKHOUSE_RESTORE_BACKUP=19700101T000000Z/full
-check "/health answers 200" wait_healthy "$MISSING"
 check "the log says the restore failed" wait_log "$MISSING" 'restore: failed'
+check "/health answers 200" wait_healthy "$MISSING"
 
 echo "== a bucket the server cannot reach"
 BAD="$PREFIX-bad"
@@ -239,6 +294,115 @@ output=$(docker run --rm --label "$LABEL" --network "$NET" -e "CLICKHOUSE_PASSWO
 	$(bucket_env CLICKHOUSE_RESTORE_FROM_) "$IMAGE" 2>&1) && status=0 || status=$?
 [ "$status" -ne 0 ] && pass "the container exits with a failure" || fail "the container exits with a failure"
 grep -q "CLICKHOUSE_RESTORE_BACKUP must name the backup" <<<"$output" && pass "the log says what is missing" || fail "the log says what is missing"
+
+echo "== the service becomes the first replica of a cluster"
+KEEPER="$PREFIX-keeper"
+keeper "$KEEPER"
+check "the Keeper answers" wait_healthy "$KEEPER"
+docker stop -t 60 "$SRC" >/dev/null
+docker rm "$SRC" >/dev/null
+# shellcheck disable=SC2046
+start "$SRC" $(bucket_env CLICKHOUSE_BACKUP_) $(replication_env "$KEEPER" "$SRC") \
+	-e CLICKHOUSE_BACKUP_FULL_EVERY=1h -e CLICKHOUSE_BACKUP_INCREMENTAL_EVERY=8s
+check "/health answers 200" wait_healthy "$SRC"
+is "its table is replicated" "$(engine_of "$SRC" app t)" "ReplicatedMergeTree"
+REPLICA="$PREFIX-replica"
+# shellcheck disable=SC2046
+start "$REPLICA" $(bucket_env CLICKHOUSE_BACKUP_) $(replication_env "$KEEPER" "$REPLICA") \
+	-e CLICKHOUSE_REPLICA_JOIN_ONLY=true -e CLICKHOUSE_BACKUP_INCREMENTAL_EVERY=8s
+check "a second replica joins" wait_healthy "$REPLICA"
+check "it has the rows" eventually 60 value_is "$REPLICA" "SELECT count() FROM app.t" 57000
+query "$SRC" "CREATE TABLE app.agg (k UInt8, n UInt64) ENGINE = ReplicatedSummingMergeTree ORDER BY k" >/dev/null
+query "$SRC" "CREATE MATERIALIZED VIEW app.mv TO app.agg AS SELECT id % 2 AS k, count() AS n FROM app.t GROUP BY k" >/dev/null
+query "$SRC" "CREATE DATABASE made_here ENGINE = Replicated('/clickhouse/databases/made_here', '{shard}', '{replica}')" >/dev/null
+query "$SRC" "CREATE TABLE made_here.r (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id" >/dev/null
+query "$SRC" "INSERT INTO made_here.r SELECT number FROM numbers(40)"
+# Written on the replica that takes no backup: they reach the bucket through the first.
+query "$REPLICA" "INSERT INTO app.t SELECT number + 100000, 'replica' FROM numbers(3000)"
+check "rows written on the second replica reach the first" eventually 60 value_is "$SRC" "SELECT count() FROM app.t" 60000
+check "and so do the rows of the materialized view" eventually 60 value_is "$SRC" "SELECT sum(n) FROM app.agg" 3000
+CLUSTER_INCR=$(next_incremental "$SRC" || true)
+[[ "$CLUSTER_INCR" == "${FULL%/full}"/incr-* ]] &&
+	pass "the first replica goes on with the incrementals of the same folder ($CLUSTER_INCR)" ||
+	fail "the first replica goes on with the incrementals of the same folder ($CLUSTER_INCR)"
+check "the second replica says it takes no backup" wait_log "$REPLICA" 'backups are taken by the first replica' 5
+grep -q 'backup: started' <<<"$(logs "$REPLICA")" &&
+	fail "and takes none" || pass "and takes none"
+SRC_SUM=$(query "$SRC" "SELECT sum(id) FROM app.t")
+
+echo "== restore of the cluster's backup into a standalone service"
+CDST="$PREFIX-cdst"
+# shellcheck disable=SC2046
+start "$CDST" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RESTORE_BACKUP=$CLUSTER_INCR"
+# A restore lasts as long as the data is large; a deployment whose health
+# check fails all that time is stopped.
+wait_healthy "$CDST" && ! grep -q 'restore: finished\|restore: failed' <<<"$(logs "$CDST")" &&
+	pass "/health answers 200 while the restore runs" || fail "/health answers 200 while the restore runs"
+check "the restore finishes" wait_log "$CDST" 'restore: finished'
+check "/health answers 200" wait_healthy "$CDST"
+is "every row of the cluster is there" "$(query "$CDST" "SELECT count() FROM app.t")" "60000"
+is "the rows are the same" "$(query "$CDST" "SELECT sum(id) FROM app.t")" "$SRC_SUM"
+is "the databases are plain ones" "$(database_engines "$CDST")" "Atomic,Atomic,Atomic"
+is "ReplicatedMergeTree came back as MergeTree" "$(engine_of "$CDST" app t)" "MergeTree"
+is "ReplicatedSummingMergeTree as SummingMergeTree" "$(engine_of "$CDST" app agg)" "SummingMergeTree"
+is "a database made in the cluster has its rows" "$(query "$CDST" "SELECT count() FROM made_here.r")" "40"
+is "nothing is replicated" "$(query "$CDST" "SELECT count() FROM system.replicas")" "0"
+is "the view answers" "$(query "$CDST" "SELECT n FROM app.v")" "60000"
+is "the SQL function is there" "$(query "$CDST" "SELECT plus_one(1)")" "2"
+check "the user and its grant are there" \
+	docker exec "$CDST" clickhouse-client --host localhost --user reader --password reader-password --query "SELECT count() FROM app.t"
+query "$CDST" "INSERT INTO app.t SELECT number + 200000, 'restored' FROM numbers(10)"
+is "it takes writes" "$(query "$CDST" "SELECT count() FROM app.t")" "60010"
+is "the materialized view takes the new rows" "$(query "$CDST" "SELECT sum(n) FROM app.agg")" "3010"
+check "the Keeper of the restore left no file on the volume" docker exec "$CDST" test ! -e /var/lib/clickhouse/railway-restore-keeper
+check "nor its configuration" docker exec "$CDST" test ! -e /etc/clickhouse-server/config.d/railway-restore-pass.xml
+docker exec "$CDST" bash -c 'exec 3<>/dev/tcp/127.0.0.1/9181' 2>/dev/null &&
+	fail "no Keeper is left running" || pass "no Keeper is left running"
+docker restart -t 60 "$CDST" >/dev/null
+check "/health answers 200 after a restart" wait_healthy "$CDST"
+check "the restore is not run again" wait_log "$CDST" 'restore: already done'
+is "no row is doubled" "$(query "$CDST" "SELECT count() FROM app.t")" "60010"
+
+echo "== the restored service becomes a cluster of its own"
+KEEPER2="$PREFIX-keeper2"
+keeper "$KEEPER2"
+check "its Keeper answers" wait_healthy "$KEEPER2"
+docker stop -t 60 "$CDST" >/dev/null
+docker rm "$CDST" >/dev/null
+# shellcheck disable=SC2046
+start "$CDST" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RESTORE_BACKUP=$CLUSTER_INCR" \
+	$(replication_env "$KEEPER2" "$CDST")
+check "/health answers 200" wait_healthy "$CDST"
+is "its table is replicated" "$(engine_of "$CDST" app t)" "ReplicatedMergeTree"
+is "every row is still there" "$(query "$CDST" "SELECT count() FROM app.t")" "60010"
+is "no table is read-only" "$(query "$CDST" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
+check "the log says a replica restores nothing" wait_log "$CDST" 'a restore is for a standalone service' 5
+
+echo "== the cluster backs up to another folder"
+docker stop -t 60 "$SRC" >/dev/null
+docker rm "$SRC" >/dev/null
+# shellcheck disable=SC2046
+start "$SRC" $(bucket_env CLICKHOUSE_BACKUP_) $(replication_env "$KEEPER" "$SRC") \
+	-e CLICKHOUSE_BACKUP_PATH=/cluster -e CLICKHOUSE_BACKUP_INCREMENTAL_EVERY=off
+check "/health answers 200" wait_healthy "$SRC"
+check "the new folder starts with a full backup" wait_log "$SRC" '"kind":"full".*backup: finished\|backup: finished.*"kind":"full"'
+CLUSTER_FULL=$(finished "$SRC" full)
+objects "cluster/$CLUSTER_FULL/" | grep -q '^data/app/t/' && pass "it is in that folder ($CLUSTER_FULL)" || fail "it is in that folder ($CLUSTER_FULL)"
+# From system, only what the user created: a replica has tables about Keeper
+# there that a standalone server cannot create.
+OF_THE_SERVER=$(objects "cluster/$CLUSTER_FULL/" | grep '/system/' |
+	grep -v '/system/\(users\|roles\|settings_profiles\|row_policies\|quotas\|functions\)[/.]' | head -3 | paste -sd' ' - || true)
+is "from system it has only what the user created" "$OF_THE_SERVER" ""
+CFULL="$PREFIX-cfull"
+# shellcheck disable=SC2046
+start "$CFULL" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e CLICKHOUSE_RESTORE_FROM_PATH=/cluster \
+	-e "CLICKHOUSE_RESTORE_BACKUP=$CLUSTER_FULL"
+check "a standalone service restores it" wait_log "$CFULL" 'restore: finished'
+check "/health answers 200" wait_healthy "$CFULL"
+is "every row of the cluster is there" "$(query "$CFULL" "SELECT count() FROM app.t")" "60000"
+is "the tables are plain ones" "$(engine_of "$CFULL" app t),$(engine_of "$CFULL" made_here r)" "MergeTree,MergeTree"
+check "the user and its grant are there" \
+	docker exec "$CFULL" clickhouse-client --host localhost --user reader --password reader-password --query "SELECT count() FROM app.t"
 
 echo
 if [ "$FAILURES" -eq 0 ]; then

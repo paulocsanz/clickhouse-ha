@@ -7,10 +7,12 @@
 //! startup; with it, a wrong credential or a missing bucket stops the
 //! database from booting.
 //!
-//! **What.** `BACKUP ALL` without the server's own log tables
-//! (`system.query_log` and the like): they are large, they are not the
-//! user's data, and a restore refuses a table that already has rows. Users,
-//! roles, grants and SQL functions are in the backup.
+//! **What.** Every database but the server's own, and from `system` only the
+//! tables that hold what the user created: users, roles, grants, profiles,
+//! quotas, row policies and SQL functions. The rest of `system` depends on
+//! the server it was read on (a replica has tables about Keeper that a
+//! standalone server cannot create) or is the server's own log, which a
+//! restore refuses because the table already has rows.
 //!
 //! **When.** A full backup every `CLICKHOUSE_BACKUP_FULL_EVERY` (a day), and
 //! between two of them an incremental every
@@ -29,32 +31,71 @@
 //! folder grow until the next full.
 //!
 //! The schedule is kept in a file on the volume, so a restart does not take
-//! a backup early and a new volume starts with a full one. A backup that
+//! a backup early and a new volume starts with a full one. So does a bucket
+//! or a folder the service was not backing up to before. A backup that
 //! fails is tried again under a new name; what it left in the bucket has no
 //! `.backup` file and is not a backup.
 //!
+//! **In a cluster** every replica holds all the data, so one backs up for
+//! all: the first one (config.rs), and only while it is not behind the
+//! others.
+//!
 //! **Restore.** With `CLICKHOUSE_RESTORE_FROM_*` and
-//! `CLICKHOUSE_RESTORE_BACKUP=<folder>/<backup>`, the server restores that
-//! backup once it answers, and a marker on the volume keeps it from doing so
-//! again. The base of an incremental is named in the query: the incremental
-//! records it under the source's disk name, which the restoring server does
-//! not have. It is meant for a new service with an empty volume: ClickHouse
-//! refuses to restore over a table that holds rows. Backups of this service
-//! start only after its restore finished.
+//! `CLICKHOUSE_RESTORE_BACKUP=<folder>/<backup>`, a standalone service
+//! restores that backup before it starts for good, and a marker on the volume
+//! keeps it from doing so again. It is meant for a new service with an empty
+//! volume: ClickHouse refuses to restore over a table that holds rows.
+//!
+//! The restore runs in a server of its own, started with a Keeper inside it
+//! and stopped when the restore ends. A backup taken on a replica holds
+//! `Replicated*` tables, which a server without Keeper cannot create. With
+//! the temporary Keeper they come back as they were, with their rows; the
+//! wrapper then gives them their plain engines back in the metadata
+//! (replication.rs, the same step that takes a cluster back to one service)
+//! and removes the Keeper. A backup of a standalone server goes through the
+//! same steps and nothing is converted.
+//!
+//! `/health` answers for the server of the restore as it does for the real
+//! one: a restore takes as long as the data is large, and a deployment that
+//! fails its health check is stopped. An interrupted restore is not resumed.
+//!
+//! The base of an incremental is named in the query: the incremental records
+//! it under the source's disk name, which the restoring server does not have.
 
 use crate::client::Client;
 use crate::config::{BackupConfig, Config, RestoreConfig, S3Location};
+use crate::health_server::AppState;
+use crate::keeper::{CLIENT_PORT, RAFT_PORT};
+use crate::process_manager;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn};
 
 pub const DROP_IN_NAME: &str = "railway-backup.xml";
+pub const PASS_DROP_IN_NAME: &str = "railway-restore-pass.xml";
 pub const BACKUP_DISK: &str = "railway_backups";
 pub const RESTORE_DISK: &str = "railway_restore";
 const STATE_FILE: &str = ".railway-backup.json";
 const RESTORE_MARKER: &str = ".railway-restore.json";
+/// Where the Keeper of a restore keeps its files, on the volume.
+const PASS_KEEPER_DIR: &str = "railway-restore-keeper";
+const FULL: &str = "full";
+const INCREMENTAL_PREFIX: &str = "incr-";
+const SERVER_DATABASES: &[&str] = &["system", "information_schema", "INFORMATION_SCHEMA"];
+/// The tables of `system` that hold what the user created.
+const ACCESS_TABLES: &[&str] = &[
+    "users",
+    "roles",
+    "settings_profiles",
+    "row_policies",
+    "quotas",
+    "functions",
+];
 /// How often a running backup or restore is looked at.
 const POLL: Duration = Duration::from_secs(2);
 /// The longest the scheduler sleeps before it looks at the clock again.
@@ -94,6 +135,33 @@ pub fn render_disks(backup: Option<&S3Location>, restore: Option<&S3Location>) -
     Some(xml)
 }
 
+/// The drop-in of a restore: a one-node Keeper inside the server, and the
+/// server pointed at it.
+pub fn render_pass(keeper_dir: &Path) -> String {
+    format!(
+        "<clickhouse>\n\
+         \x20   <keeper_server>\n\
+         \x20       <tcp_port>{CLIENT_PORT}</tcp_port>\n\
+         \x20       <server_id>1</server_id>\n\
+         \x20       <log_storage_path>{logs}</log_storage_path>\n\
+         \x20       <snapshot_storage_path>{snapshots}</snapshot_storage_path>\n\
+         \x20       <raft_configuration>\n\
+         \x20           <server><id>1</id><hostname>localhost</hostname><port>{RAFT_PORT}</port></server>\n\
+         \x20       </raft_configuration>\n\
+         \x20   </keeper_server>\n\
+         \x20   <zookeeper>\n\
+         \x20       <node><host>localhost</host><port>{CLIENT_PORT}</port></node>\n\
+         \x20   </zookeeper>\n\
+         \x20   <macros>\n\
+         \x20       <shard>1</shard>\n\
+         \x20       <replica>restore</replica>\n\
+         \x20   </macros>\n\
+         </clickhouse>\n",
+        logs = escape(&keeper_dir.join("logs").to_string_lossy()),
+        snapshots = escape(&keeper_dir.join("snapshots").to_string_lossy()),
+    )
+}
+
 fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -114,6 +182,11 @@ pub fn write_disks(config: &Config) -> Result<()> {
 /// What the scheduler remembers between backups, kept on the volume.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// Where the chain is, as the disk's endpoint. A schedule kept for
+    /// another bucket or folder is not this one's: the next backup there is
+    /// a full one.
+    #[serde(default)]
+    pub target: String,
     /// Folder of the current full backup and its incrementals.
     pub chain: String,
     /// Unix time the full backup of the chain started.
@@ -168,11 +241,13 @@ pub fn stamp(unix: u64) -> String {
     )
 }
 
-const FULL: &str = "full";
-const INCREMENTAL_PREFIX: &str = "incr-";
-
 fn disk(name: &str, backup: &str) -> String {
     format!("Disk('{name}', '{backup}')")
+}
+
+/// A database name as an identifier in a query.
+fn quoted(name: &str) -> String {
+    format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))
 }
 
 /// The full backup an incremental was taken on top of; `None` for a backup
@@ -183,23 +258,35 @@ pub fn base_of(backup: &str) -> Option<String> {
         .then(|| format!("{chain}/{FULL}"))
 }
 
-/// `excluded` are tables of the `system` database to leave out.
-pub fn backup_statement(excluded: &[String], backup: &str, base: Option<&str>) -> String {
-    let mut sql = String::from("BACKUP ALL");
-    if !excluded.is_empty() {
-        let tables: Vec<String> = excluded.iter().map(|t| format!("system.{t}")).collect();
-        sql.push_str(&format!(" EXCEPT TABLES {}", tables.join(", ")));
-    }
-    sql.push_str(&format!(" TO {} SETTINGS async = 1", disk(BACKUP_DISK, backup)));
+/// `databases` are the user's; the tables of `system` that hold what the
+/// user created are always added.
+pub fn backup_statement(databases: &[String], backup: &str, base: Option<&str>) -> String {
+    let elements: Vec<String> = databases
+        .iter()
+        .map(|database| format!("DATABASE {}", quoted(database)))
+        .chain(
+            ACCESS_TABLES
+                .iter()
+                .map(|table| format!("TABLE system.{table}")),
+        )
+        .collect();
+    let mut sql = format!(
+        "BACKUP {} TO {} SETTINGS async = 1",
+        elements.join(", "),
+        disk(BACKUP_DISK, backup)
+    );
     if let Some(base) = base {
         sql.push_str(&format!(", base_backup = {}", disk(BACKUP_DISK, base)));
     }
     sql
 }
 
+/// A new service already has `default` and the database of `CLICKHOUSE_DB`
+/// as plain databases; in a backup taken on a replica they are replicated
+/// ones. The tables are restored into the databases that are there.
 pub fn restore_statement(backup: &str) -> String {
     let mut sql = format!(
-        "RESTORE ALL FROM {} SETTINGS async = 1",
+        "RESTORE ALL FROM {} SETTINGS async = 1, allow_different_database_def = 1",
         disk(RESTORE_DISK, backup)
     );
     if let Some(base) = base_of(backup) {
@@ -235,123 +322,232 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Start one backup or restore and wait for it to end.
+async fn run(client: &Client, statement: &str, done: &str) -> Result<Progress> {
+    let started = client.query(&format!("{statement} FORMAT TSV")).await?;
+    let id = started.split('\t').next().unwrap_or_default().trim();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        bail!("the server gave no operation id");
+    }
+    loop {
+        tokio::time::sleep(POLL).await;
+        let row = client
+            .query(&format!(
+                "SELECT toString(status) AS status, error, toString(num_files) AS files, \
+                 toString(total_size) AS bytes FROM system.backups WHERE id = '{id}' \
+                 FORMAT JSONEachRow"
+            ))
+            .await?;
+        let Some(line) = row.lines().next() else {
+            bail!("the server forgot the operation: it restarted before the end");
+        };
+        let progress: Progress =
+            serde_json::from_str(line).context("unreadable row in system.backups")?;
+        if progress.status == done {
+            return Ok(progress);
+        }
+        if progress.status.ends_with("_FAILED") || progress.status.ends_with("_CANCELLED") {
+            bail!(
+                "{}",
+                progress.error.lines().next().unwrap_or(&progress.status)
+            );
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Restored {
     backup: String,
     finished_at: u64,
 }
 
-pub struct Runner {
-    client: Client,
-    data_dir: PathBuf,
-    backup: Option<BackupConfig>,
-    restore: Option<RestoreConfig>,
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestoreState {
+    NotAsked,
+    /// Asked for, and this volume has not been restored yet.
+    Pending,
+    Done,
+    /// The volume was restored from this other backup.
+    Other(String),
 }
 
-impl Runner {
-    /// `None` when there is nothing to back up or restore.
-    pub fn new(config: &Config) -> Option<Self> {
-        let credentials = config
-            .backup
-            .as_ref()
-            .map(|b| &b.credentials)
-            .or(config.restore.as_ref().map(|r| &r.credentials))?;
-        Some(Self {
-            client: Client::new(config.http_port, &credentials.user, &credentials.password),
-            data_dir: config.data_dir.clone(),
-            backup: config.backup.clone(),
-            restore: config.restore.clone(),
-        })
+pub fn restore_state(data_dir: &Path, restore: Option<&RestoreConfig>) -> RestoreState {
+    let Some(restore) = restore else {
+        return RestoreState::NotAsked;
+    };
+    match read_json::<Restored>(&data_dir.join(RESTORE_MARKER)) {
+        None => RestoreState::Pending,
+        Some(done) if done.backup == restore.backup => RestoreState::Done,
+        Some(done) => RestoreState::Other(done.backup),
     }
+}
 
-    /// Start one operation and wait for it to end.
-    async fn run(&self, statement: &str, done: &str) -> Result<Progress> {
-        let started = self.client.query(&format!("{statement} FORMAT TSV")).await?;
-        let id = started.split('\t').next().unwrap_or_default().trim();
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            bail!("the server gave no operation id");
+/// Run the restore this service was asked for, if it has not run on this
+/// volume. Returns whether a restore server ran: its tables may be
+/// replicated ones, which the caller makes standalone before the real start.
+/// A restore that fails is logged and does not stop the service.
+pub async fn restore_if_asked(config: &Config, args: &[String], health: &AppState) -> Result<bool> {
+    let Some(restore) = &config.restore else {
+        return Ok(false);
+    };
+    match restore_state(&config.data_dir, Some(restore)) {
+        RestoreState::NotAsked => Ok(false),
+        RestoreState::Done => {
+            info!(backup = %restore.backup, "restore: already done on this volume");
+            Ok(false)
         }
-        loop {
-            tokio::time::sleep(POLL).await;
-            let row = self
-                .client
-                .query(&format!(
-                    "SELECT toString(status) AS status, error, toString(num_files) AS files, \
-                     toString(total_size) AS bytes FROM system.backups WHERE id = '{id}' \
-                     FORMAT JSONEachRow"
-                ))
-                .await?;
-            let Some(line) = row.lines().next() else {
-                bail!("the server forgot the operation: it restarted before the end");
-            };
-            let progress: Progress =
-                serde_json::from_str(line).context("unreadable row in system.backups")?;
-            if progress.status == done {
-                return Ok(progress);
-            }
-            if progress.status.ends_with("_FAILED") || progress.status.ends_with("_CANCELLED") {
-                bail!("{}", progress.error.lines().next().unwrap_or(&progress.status));
-            }
-        }
-    }
-
-    async fn wait_for_server(&self) {
-        while self.client.query("SELECT 1").await.is_err() {
-            tokio::time::sleep(POLL).await;
-        }
-    }
-
-    /// `Ok(true)` when the volume holds the backup asked for.
-    async fn restore(&self, restore: &RestoreConfig) -> Result<bool> {
-        let marker = self.data_dir.join(RESTORE_MARKER);
-        if let Some(done) = read_json::<Restored>(&marker) {
-            if done.backup == restore.backup {
-                info!(backup = %restore.backup, "restore: already done on this volume");
-                return Ok(true);
-            }
+        RestoreState::Other(done) => {
             warn!(
-                restored = %done.backup,
+                restored = %done,
                 asked = %restore.backup,
                 "restore: this volume was already restored from another backup; nothing is restored again"
             );
-            return Ok(false);
+            Ok(false)
         }
-        info!(backup = %restore.backup, "restore: started");
-        let started = now();
-        let progress = self
-            .run(&restore_statement(&restore.backup), "RESTORED")
-            .await?;
-        write_json(
-            &marker,
-            &Restored {
-                backup: restore.backup.clone(),
-                finished_at: now(),
-            },
-        )?;
-        info!(
-            backup = %restore.backup,
-            files = %progress.files,
-            bytes = %progress.bytes,
-            seconds = now().saturating_sub(started),
-            "restore: finished"
-        );
-        Ok(true)
+        RestoreState::Pending => {
+            restore_pass(config, restore, args, health).await?;
+            Ok(true)
+        }
+    }
+}
+
+enum PassEnd {
+    Restored(Result<Progress>),
+    ServerStopped,
+    Terminated,
+}
+
+async fn restore_pass(
+    config: &Config,
+    restore: &RestoreConfig,
+    args: &[String],
+    health: &AppState,
+) -> Result<()> {
+    let keeper_dir = config.data_dir.join(PASS_KEEPER_DIR);
+    let drop_in = config.config_d.join(PASS_DROP_IN_NAME);
+    // A restore that died halfway left its Keeper behind.
+    let _ = std::fs::remove_dir_all(&keeper_dir);
+    crate::server_config::write_drop_in(
+        &config.config_d,
+        PASS_DROP_IN_NAME,
+        &render_pass(&keeper_dir),
+    )?;
+
+    info!(backup = %restore.backup, "restore: started");
+    let started = now();
+    let shutdown_timeout = Duration::from_secs(config.shutdown_timeout_secs);
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut child = process_manager::spawn_server(args, false)?;
+    if let Some(pid) = child.id() {
+        health.child_pid.store(pid as i32, Ordering::Relaxed);
+    }
+    let client = Client::new(
+        config.http_port,
+        &restore.credentials.user,
+        &restore.credentials.password,
+    );
+    let statement = restore_statement(&restore.backup);
+    let end = tokio::select! {
+        _ = child.wait() => PassEnd::ServerStopped,
+        _ = sigterm.recv() => PassEnd::Terminated,
+        result = async {
+            // The entrypoint's first-boot server answers too; the restore
+            // waits for the one that stays.
+            while health.ready().await.is_err() {
+                tokio::time::sleep(POLL).await;
+            }
+            run(&client, &statement, "RESTORED").await
+        } => PassEnd::Restored(result),
+    };
+    process_manager::stop(&mut child, shutdown_timeout).await;
+    health.child_pid.store(0, Ordering::Relaxed);
+    let _ = std::fs::remove_file(&drop_in);
+    let _ = std::fs::remove_dir_all(&keeper_dir);
+
+    let outcome = match end {
+        PassEnd::Terminated => {
+            info!("received SIGTERM during the restore, shutting down");
+            std::process::exit(0);
+        }
+        PassEnd::ServerStopped => Err(anyhow::anyhow!(
+            "the server stopped before the restore ended"
+        )),
+        PassEnd::Restored(result) => result,
+    };
+    match outcome {
+        Ok(progress) => {
+            write_json(
+                &config.data_dir.join(RESTORE_MARKER),
+                &Restored {
+                    backup: restore.backup.clone(),
+                    finished_at: now(),
+                },
+            )?;
+            info!(
+                backup = %restore.backup,
+                files = %progress.files,
+                bytes = %progress.bytes,
+                seconds = now().saturating_sub(started),
+                "restore: finished"
+            );
+        }
+        Err(e) => {
+            error!(backup = %restore.backup, error = %format!("{e:#}"), "restore: failed");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct Named {
+    name: String,
+}
+
+pub struct Runner {
+    client: Client,
+    data_dir: PathBuf,
+    backup: BackupConfig,
+    health: Arc<AppState>,
+}
+
+impl Runner {
+    /// `None` when this service takes no backup: no bucket, or a restore it
+    /// was asked for that did not happen (its backups would be of nothing).
+    pub fn new(config: &Config, health: Arc<AppState>) -> Option<Self> {
+        let backup = config.backup.clone()?;
+        match restore_state(&config.data_dir, config.restore.as_ref()) {
+            RestoreState::NotAsked | RestoreState::Done => {}
+            RestoreState::Pending | RestoreState::Other(_) => return None,
+        }
+        Some(Self {
+            client: Client::new(
+                config.http_port,
+                &backup.credentials.user,
+                &backup.credentials.password,
+            ),
+            data_dir: config.data_dir.clone(),
+            backup,
+            health,
+        })
     }
 
-    async fn excluded_tables(&self) -> Result<Vec<String>> {
-        let tables = self
+    async fn databases(&self) -> Result<Vec<String>> {
+        let excluded: Vec<String> = SERVER_DATABASES.iter().map(|d| format!("'{d}'")).collect();
+        let rows = self
             .client
-            .query(
-                "SELECT name FROM system.tables WHERE database = 'system' \
-                 AND engine LIKE '%MergeTree%' ORDER BY name FORMAT TSV",
-            )
+            .query(&format!(
+                "SELECT name FROM system.databases WHERE name NOT IN ({}) ORDER BY name \
+                 FORMAT JSONEachRow",
+                excluded.join(", ")
+            ))
             .await?;
-        Ok(tables
-            .lines()
-            .map(str::trim)
-            .filter(|name| crate::replication::is_plain_name(name))
-            .map(str::to_string)
-            .collect())
+        rows.lines()
+            .map(|line| {
+                serde_json::from_str::<Named>(line)
+                    .map(|row| row.name)
+                    .context("unreadable row in system.databases")
+            })
+            .collect()
     }
 
     /// Take a backup and record it: an incremental in `chain`, or a full
@@ -372,6 +568,7 @@ impl Runner {
                 let name = format!("{chain}/{FULL}");
                 (
                     State {
+                        target: self.backup.location.url(),
                         chain,
                         full_at: started,
                         last_at: started,
@@ -382,13 +579,13 @@ impl Runner {
             }
         };
         info!(backup = %name, kind, "backup: started");
-        let excluded = self.excluded_tables().await?;
-        let progress = self
-            .run(
-                &backup_statement(&excluded, &name, base_of(&name).as_deref()),
-                "BACKUP_CREATED",
-            )
-            .await?;
+        let databases = self.databases().await?;
+        let progress = run(
+            &self.client,
+            &backup_statement(&databases, &name, base_of(&name).as_deref()),
+            "BACKUP_CREATED",
+        )
+        .await?;
         write_json(&self.data_dir.join(STATE_FILE), &next)?;
         info!(
             backup = %name,
@@ -403,26 +600,14 @@ impl Runner {
 
     /// Run for the life of the container.
     pub async fn run_forever(self) {
-        self.wait_for_server().await;
-        if let Some(restore) = &self.restore {
-            match self.restore(restore).await {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(e) => {
-                    error!(backup = %restore.backup, error = %format!("{e:#}"), "restore: failed");
-                    return;
-                }
-            }
-        }
-        let Some(backup) = &self.backup else {
-            return;
-        };
         let retry_after = RETRY_AFTER
-            .min(backup.full_every)
-            .min(backup.incremental_every.unwrap_or(u64::MAX));
-        let mut state: Option<State> = read_json(&self.data_dir.join(STATE_FILE));
+            .min(self.backup.full_every)
+            .min(self.backup.incremental_every.unwrap_or(u64::MAX));
+        let target = self.backup.location.url();
+        let mut state = read_json::<State>(&self.data_dir.join(STATE_FILE))
+            .filter(|state| state.target == target);
         loop {
-            let chain = match due(state.as_ref(), now(), backup) {
+            let chain = match due(state.as_ref(), now(), &self.backup) {
                 Due::Wait(secs) => {
                     tokio::time::sleep(Duration::from_secs(secs.clamp(1, MAX_SLEEP))).await;
                     continue;
@@ -430,6 +615,12 @@ impl Runner {
                 Due::Full => None,
                 Due::Incremental => state.as_ref(),
             };
+            // Not while the server is starting, and on a replica not while
+            // it is behind the others: the backup would lack their rows.
+            if self.health.ready().await.is_err() {
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
             match self.back_up(chain).await {
                 Ok(next) => state = Some(next),
                 Err(e) => {
@@ -456,20 +647,25 @@ mod tests {
         }
     }
 
+    fn credentials() -> Credentials {
+        Credentials {
+            user: "default".into(),
+            password: "pw".into(),
+        }
+    }
+
     fn config(full_every: u64, incremental_every: Option<u64>) -> BackupConfig {
         BackupConfig {
             location: location("b"),
             full_every,
             incremental_every,
-            credentials: Credentials {
-                user: "default".into(),
-                password: "pw".into(),
-            },
+            credentials: credentials(),
         }
     }
 
     fn state(full_at: u64, last_at: u64) -> State {
         State {
+            target: "https://t3.storageapi.dev/b/clickhouse/".into(),
             chain: "c".into(),
             full_at,
             last_at,
@@ -490,12 +686,31 @@ mod tests {
         assert!(xml.contains("<endpoint>https://t3.storageapi.dev/dst/clickhouse/</endpoint>"));
         assert!(xml.contains("<access_key_id>key&amp;id</access_key_id>"));
         assert!(xml.contains("<secret_access_key>s&lt;e&gt;cret</secret_access_key>"));
-        assert_eq!(xml.matches("<skip_access_check>true</skip_access_check>").count(), 2);
+        assert_eq!(
+            xml.matches("<skip_access_check>true</skip_access_check>")
+                .count(),
+            2
+        );
         assert!(xml.contains("<allowed_disk>railway_backups</allowed_disk>"));
         assert!(xml.contains("<allowed_disk>railway_restore</allowed_disk>"));
 
         let only_restore = render_disks(None, Some(&location("dst"))).unwrap();
         assert!(!only_restore.contains("railway_backups"));
+    }
+
+    #[test]
+    fn a_restore_gets_a_keeper_of_its_own_on_the_volume() {
+        let xml = render_pass(Path::new("/var/lib/clickhouse/railway-restore-keeper"));
+        assert!(xml.contains("<tcp_port>9181</tcp_port>"));
+        assert!(xml.contains(
+            "<log_storage_path>/var/lib/clickhouse/railway-restore-keeper/logs</log_storage_path>"
+        ));
+        assert!(xml.contains(
+            "<server><id>1</id><hostname>localhost</hostname><port>9234</port></server>"
+        ));
+        assert!(xml.contains("<node><host>localhost</host><port>9181</port></node>"));
+        assert!(xml.contains("<shard>1</shard>"));
+        assert!(xml.contains("<replica>restore</replica>"));
     }
 
     #[test]
@@ -508,11 +723,17 @@ mod tests {
         let config = config(86400, Some(3600));
         assert_eq!(due(Some(&state(0, 0)), 3_599, &config), Due::Wait(1));
         assert_eq!(due(Some(&state(0, 0)), 3_600, &config), Due::Incremental);
-        assert_eq!(due(Some(&state(0, 3_600)), 5_000, &config), Due::Wait(2_200));
+        assert_eq!(
+            due(Some(&state(0, 3_600)), 5_000, &config),
+            Due::Wait(2_200)
+        );
         // The full wins when both are due.
         assert_eq!(due(Some(&state(0, 82_800)), 86_400, &config), Due::Full);
         // The next full is nearer than the next incremental.
-        assert_eq!(due(Some(&state(0, 84_000)), 85_000, &config), Due::Wait(1_400));
+        assert_eq!(
+            due(Some(&state(0, 84_000)), 85_000, &config),
+            Due::Wait(1_400)
+        );
     }
 
     #[test]
@@ -525,7 +746,10 @@ mod tests {
     #[test]
     fn a_clock_set_back_waits_instead_of_backing_up() {
         let config = config(86400, Some(3600));
-        assert_eq!(due(Some(&state(10_000, 10_000)), 5_000, &config), Due::Wait(8_600));
+        assert_eq!(
+            due(Some(&state(10_000, 10_000)), 5_000, &config),
+            Due::Wait(8_600)
+        );
     }
 
     #[test]
@@ -538,41 +762,100 @@ mod tests {
     }
 
     #[test]
-    fn the_backup_leaves_out_the_log_tables_and_builds_on_its_base() {
-        assert_eq!(
-            backup_statement(&[], "c/full", None),
-            "BACKUP ALL TO Disk('railway_backups', 'c/full') SETTINGS async = 1"
-        );
-        assert_eq!(
-            backup_statement(
-                &["query_log".into(), "trace_log".into()],
-                "c/incr-1",
-                Some("c/full")
-            ),
-            "BACKUP ALL EXCEPT TABLES system.query_log, system.trace_log \
-             TO Disk('railway_backups', 'c/incr-1') \
-             SETTINGS async = 1, base_backup = Disk('railway_backups', 'c/full')"
-        );
-    }
-
-    #[test]
     fn an_incremental_builds_on_the_full_of_its_folder() {
-        assert_eq!(base_of("c/incr-20261208T003000Z").as_deref(), Some("c/full"));
+        assert_eq!(
+            base_of("c/incr-20261208T003000Z").as_deref(),
+            Some("c/full")
+        );
         assert_eq!(base_of("a/b/c/incr-1").as_deref(), Some("a/b/c/full"));
         assert_eq!(base_of("c/full"), None);
         assert_eq!(base_of("incr-1"), None);
     }
 
     #[test]
+    fn the_backup_names_the_user_databases_and_what_the_user_created_in_system() {
+        const ACCESS: &str = "TABLE system.users, TABLE system.roles, \
+             TABLE system.settings_profiles, TABLE system.row_policies, TABLE system.quotas, \
+             TABLE system.functions";
+        assert_eq!(
+            backup_statement(&["app".into(), "default".into()], "c/full", None),
+            format!(
+                "BACKUP DATABASE `app`, DATABASE `default`, {ACCESS} \
+                 TO Disk('railway_backups', 'c/full') SETTINGS async = 1"
+            )
+        );
+        assert_eq!(
+            backup_statement(&["app".into()], "c/incr-1", Some("c/full")),
+            format!(
+                "BACKUP DATABASE `app`, {ACCESS} TO Disk('railway_backups', 'c/incr-1') \
+                 SETTINGS async = 1, base_backup = Disk('railway_backups', 'c/full')"
+            )
+        );
+        // No user database at all: what the user created in system still is.
+        assert!(backup_statement(&[], "c/full", None).starts_with("BACKUP TABLE system.users, "));
+    }
+
+    #[test]
+    fn a_database_name_cannot_leave_its_quotes() {
+        assert_eq!(quoted("my-db"), "`my-db`");
+        assert_eq!(quoted("a`b"), "`a\\`b`");
+        assert_eq!(quoted("a\\`b"), "`a\\\\\\`b`");
+    }
+
+    #[test]
     fn the_restore_reads_the_restore_disk_and_names_the_base() {
         assert_eq!(
             restore_statement("c/full"),
-            "RESTORE ALL FROM Disk('railway_restore', 'c/full') SETTINGS async = 1"
+            "RESTORE ALL FROM Disk('railway_restore', 'c/full') \
+             SETTINGS async = 1, allow_different_database_def = 1"
         );
         assert_eq!(
             restore_statement("c/incr-1"),
             "RESTORE ALL FROM Disk('railway_restore', 'c/incr-1') \
-             SETTINGS async = 1, base_backup = Disk('railway_restore', 'c/full')"
+             SETTINGS async = 1, allow_different_database_def = 1, \
+             base_backup = Disk('railway_restore', 'c/full')"
+        );
+    }
+
+    #[test]
+    fn a_restore_is_pending_until_the_volume_carries_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let restore = RestoreConfig {
+            location: location("src"),
+            backup: "c/full".into(),
+            credentials: credentials(),
+        };
+        assert_eq!(restore_state(dir.path(), None), RestoreState::NotAsked);
+        assert_eq!(
+            restore_state(dir.path(), Some(&restore)),
+            RestoreState::Pending
+        );
+
+        let marker = dir.path().join(RESTORE_MARKER);
+        write_json(
+            &marker,
+            &Restored {
+                backup: "c/full".into(),
+                finished_at: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            restore_state(dir.path(), Some(&restore)),
+            RestoreState::Done
+        );
+
+        write_json(
+            &marker,
+            &Restored {
+                backup: "b/full".into(),
+                finished_at: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            restore_state(dir.path(), Some(&restore)),
+            RestoreState::Other("b/full".into())
         );
     }
 
@@ -585,5 +868,11 @@ mod tests {
         assert_eq!(read_json::<State>(&path), Some(state(1, 2)));
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(read_json::<State>(&path), None);
+        // A file written before the target was recorded names no target.
+        std::fs::write(&path, r#"{"chain":"c","full_at":1,"last_at":2}"#).unwrap();
+        assert_eq!(
+            read_json::<State>(&path).map(|state| state.target),
+            Some(String::new())
+        );
     }
 }

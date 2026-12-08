@@ -57,7 +57,6 @@ fn spawn(mut command: Command) -> Result<Child> {
 pub async fn supervise(mut child: Child, shutdown_timeout: Duration) -> Result<()> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    let pid = child.id().map(|id| Pid::from_raw(id as i32));
 
     tokio::select! {
         status = child.wait() => {
@@ -80,15 +79,22 @@ pub async fn supervise(mut child: Child, shutdown_timeout: Duration) -> Result<(
         _ = sigint.recv() => info!("received SIGINT, shutting down"),
     }
 
-    if let Some(pid) = pid {
-        let _ = signal::kill(pid, Signal::SIGTERM);
-        tokio::select! {
-            _ = child.wait() => {}
-            _ = tokio::time::sleep(shutdown_timeout) => {
-                warn!("the process did not exit in time, killing it");
-                let _ = child.kill().await;
-            }
+    stop(&mut child, shutdown_timeout).await;
+    std::process::exit(0);
+}
+
+/// SIGTERM the process and wait for it to end; kill it after `timeout`.
+pub async fn stop(child: &mut Child, timeout: Duration) {
+    let Some(pid) = child.id().map(|id| Pid::from_raw(id as i32)) else {
+        // Already reaped.
+        return;
+    };
+    let _ = signal::kill(pid, Signal::SIGTERM);
+    tokio::select! {
+        _ = child.wait() => {}
+        _ = tokio::time::sleep(timeout) => {
+            warn!("the process did not exit in time, killing it");
+            let _ = child.kill().await;
         }
     }
-    std::process::exit(0);
 }

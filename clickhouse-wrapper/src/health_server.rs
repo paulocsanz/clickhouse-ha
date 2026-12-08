@@ -51,7 +51,7 @@ impl AppState {
         Self { keeper: true, ..Self::new(0, None) }
     }
 
-    async fn ready(&self) -> std::result::Result<(), &'static str> {
+    pub async fn ready(&self) -> std::result::Result<(), &'static str> {
         if self.keeper {
             return crate::keeper::probe().await;
         }
