@@ -339,6 +339,12 @@ start "$CDST" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e "CLICKHOUSE_RESTORE_BACK
 wait_healthy "$CDST" && ! grep -q 'restore: finished\|restore: failed' <<<"$(logs "$CDST")" &&
 	pass "/health answers 200 while the restore runs" || fail "/health answers 200 while the restore runs"
 check "the restore finishes" wait_log "$CDST" 'restore: finished'
+# A server told to stop waits for open connections, the wrapper's idle ones
+# included: that made a restore of seconds last half a minute.
+RESTORE_SECONDS=$(logs "$CDST" | grep 'restore: finished' | sed -E 's/.*"seconds":([0-9]+).*/\1/')
+[ "${RESTORE_SECONDS:-99}" -lt 25 ] &&
+	pass "its server stops without waiting for a connection of the wrapper (${RESTORE_SECONDS}s in all)" ||
+	fail "its server stops without waiting for a connection of the wrapper (${RESTORE_SECONDS}s in all)"
 check "/health answers 200" wait_healthy "$CDST"
 is "every row of the cluster is there" "$(query "$CDST" "SELECT count() FROM app.t")" "60000"
 is "the rows are the same" "$(query "$CDST" "SELECT sum(id) FROM app.t")" "$SRC_SUM"

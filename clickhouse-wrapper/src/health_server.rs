@@ -40,6 +40,9 @@ impl AppState {
             child_pid: AtomicI32::new(0),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
+                // No connection is kept between two pings: a server told to
+                // stop waits for every open connection, an idle one too.
+                .pool_max_idle_per_host(0)
                 .build()
                 .expect("a plain HTTP client always builds"),
             replication,

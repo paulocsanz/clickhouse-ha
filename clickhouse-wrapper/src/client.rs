@@ -19,6 +19,9 @@ impl Client {
             password: password.to_string(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(120))
+                // No connection is kept between two queries: a server told
+                // to stop waits for every open connection, an idle one too.
+                .pool_max_idle_per_host(0)
                 .build()
                 .expect("a plain HTTP client always builds"),
         }
