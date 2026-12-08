@@ -105,6 +105,9 @@ services = {
             "dataNodesVariable": "CLICKHOUSE_NODES",
             "dataNodesEntryFormat": "{host}",
             "dataNodeHealthCheck": {"path": "/health", "port": 8080},
+            # 200 only on this service, and only while it holds everything the
+            # other replicas hold: the revert to standalone keeps it alone.
+            "dataNodeRoleCheck": {"path": "/role", "port": 8080},
             "internalNodeHealthCheck": {"path": "/health", "port": 8080},
             "edgeHealthCheck": {"path": "/stats", "port": 8404},
         },

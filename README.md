@@ -55,8 +55,12 @@ for every replica: see "One CA for the cluster".
 
 - `GET /health`: 200 once the final server answers `/ping`. During first-boot initialization upstream runs a
   temporary server on loopback; the probe stays 503 until the real one is up.
-- `GET /role`: 200 `{"role":"primary"}` when healthy. ClickHouse has no single primary, so every healthy member
-  answers 200 and there is no switchover route.
+- `GET /role`: on a server with no replication, 200 `{"role":"primary"}` when healthy. In a cluster every replica
+  takes writes, so "primary" names something else: the node a revert to standalone keeps. The first replica
+  answers 200 only while it holds everything the others hold (no part to fetch, no log entry or DDL not applied,
+  connected to Keeper); while it lags it answers 503 `{"role":"replica","reason":"..."}`. Every other replica
+  answers 503 `{"role":"replica"}`. The template declares it as `dataNodeRoleCheck`, so the panel's revert waits for
+  the first replica to catch up, and the platform refuses a revert while it has not. There is no switchover route.
 
 ## Cluster
 

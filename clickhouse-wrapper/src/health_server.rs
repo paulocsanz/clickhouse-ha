@@ -1,8 +1,12 @@
 //! Health server on `HEALTH_PORT` (default 8080).
 //!
 //! - `GET /health`: 200 once the final server answers, 503 before.
-//! - `GET /role`: 200 `{"role":"primary"}` on a server that takes writes.
-//!   ClickHouse has no single primary, so every healthy member answers 200.
+//! - `GET /role`: 200 `{"role":"primary"}` on the one node the platform may
+//!   keep alone. Every replica takes writes, so "primary" here does not mean
+//!   "the writer": it is the node a revert to standalone keeps (the first
+//!   replica), and only while it holds everything the others hold. Any other
+//!   replica answers 503 `{"role":"replica"}`, and so does the first one
+//!   while it lags. A server with no replication answers 200 when healthy.
 //! - `POST /tls/sign`: on the first replica of a cluster only, a certificate
 //!   for another replica's key, signed by the cluster's CA (tls.rs). Asked
 //!   with the cluster's token; 404 everywhere else.
@@ -14,7 +18,8 @@
 //! `clickhouse-server` (the entrypoint replaces itself with the server only
 //! for the final start).
 
-use crate::replication::ReplicationState;
+use crate::client::Client;
+use crate::replication::{first_replica_lag, ReplicationState};
 use crate::tls::{SignError, SignRequest, Signer, SIGN_PATH};
 use anyhow::{Context, Result};
 use axum::{
@@ -43,7 +48,22 @@ pub struct AppState {
     keeper: bool,
     /// `Some` on the first replica of a cluster.
     signer: Option<Arc<Signer>>,
+    member: Member,
 }
+
+/// Which node this is, for `/role`.
+pub enum Member {
+    /// No replication: the only server.
+    Alone,
+    /// The first replica of a cluster, asked over loopback whether it lags.
+    First(Client),
+    /// A replica added to the first one.
+    Added,
+}
+
+/// How long `/role` waits for the first replica's lag query. The query reads
+/// Keeper for every replicated table; a slow answer is no answer.
+const LAG_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl AppState {
     pub fn new(http_port: u16, replication: Option<Arc<ReplicationState>>) -> Self {
@@ -60,11 +80,16 @@ impl AppState {
             replication,
             keeper: false,
             signer: None,
+            member: Member::Alone,
         }
     }
 
     pub fn with_signer(self, signer: Option<Arc<Signer>>) -> Self {
         Self { signer, ..self }
+    }
+
+    pub fn with_member(self, member: Member) -> Self {
+        Self { member, ..self }
     }
 
     pub fn keeper() -> Self {
@@ -122,13 +147,34 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
-async fn role(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.ready().await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "role": "primary" }))),
-        Err(reason) => (
+async fn role(State(state): State<Arc<AppState>>) -> Response {
+    let answer = |status, body| (status, Json(body)).into_response();
+    if let Err(reason) = state.ready().await {
+        return answer(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "role": "unknown", "reason": reason })),
-        ),
+            serde_json::json!({ "role": "unknown", "reason": reason }),
+        );
+    }
+    let primary = serde_json::json!({ "role": "primary" });
+    match &state.member {
+        Member::Alone => answer(StatusCode::OK, primary),
+        Member::Added => {
+            answer(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({ "role": "replica" }))
+        }
+        Member::First(client) => {
+            match tokio::time::timeout(LAG_CHECK_TIMEOUT, first_replica_lag(client)).await {
+                Ok(Ok(None)) => answer(StatusCode::OK, primary),
+                Ok(Ok(Some(reason))) => answer(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({ "role": "replica", "reason": reason }),
+                ),
+                // Not known to hold everything: not the node to keep alone.
+                Ok(Err(_)) | Err(_) => answer(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({ "role": "unknown", "reason": "could not check the other replicas" }),
+                ),
+            }
+        }
     }
 }
 

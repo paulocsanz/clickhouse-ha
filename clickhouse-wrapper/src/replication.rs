@@ -366,6 +366,37 @@ impl ReplicationState {
     }
 }
 
+/// What the first replica still lacks of what the other replicas hold: a
+/// table that has parts to fetch or log entries not read yet, a database with
+/// DDL not applied yet, or either one cut off from Keeper (it cannot know what
+/// it lacks). The first replica is the one a revert to standalone keeps, so
+/// this is the data such a revert would lose.
+const FIRST_REPLICA_LAG: &str = "SELECT \
+     (SELECT count() FROM system.replicas \
+      WHERE is_readonly OR is_session_expired OR inserts_in_queue > 0 OR log_pointer < log_max_index), \
+     (SELECT count() FROM system.database_replicas \
+      WHERE is_readonly OR is_session_expired OR log_ptr < max_log_ptr) \
+     FORMAT TSV";
+
+/// `None` when the first replica holds everything, else why it does not.
+pub async fn first_replica_lag(client: &Client) -> Result<Option<String>> {
+    let body = client.query(FIRST_REPLICA_LAG).await?;
+    let mut counts = body.split_whitespace().map(str::parse::<u64>);
+    match (counts.next(), counts.next()) {
+        (Some(Ok(tables)), Some(Ok(databases))) => Ok(lag_reason(tables, databases)),
+        _ => anyhow::bail!("unexpected answer to the lag query: {}", body.trim()),
+    }
+}
+
+fn lag_reason(tables: u64, databases: u64) -> Option<String> {
+    match (tables, databases) {
+        (0, 0) => None,
+        (t, 0) => Some(format!("{t} table(s) behind the other replicas")),
+        (0, d) => Some(format!("{d} database(s) behind the other replicas")),
+        (t, d) => Some(format!("{t} table(s) and {d} database(s) behind the other replicas")),
+    }
+}
+
 pub struct Reconciler {
     config: ReplicationConfig,
     client: Client,
@@ -518,6 +549,17 @@ impl Reconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_replica_lags_while_any_table_or_database_does() {
+        assert_eq!(lag_reason(0, 0), None);
+        assert_eq!(lag_reason(2, 0).as_deref(), Some("2 table(s) behind the other replicas"));
+        assert_eq!(lag_reason(0, 1).as_deref(), Some("1 database(s) behind the other replicas"));
+        assert_eq!(
+            lag_reason(1, 1).as_deref(),
+            Some("1 table(s) and 1 database(s) behind the other replicas")
+        );
+    }
 
     fn db(name: &str, engine: &str, tables: u64) -> LocalDatabase {
         LocalDatabase { name: name.into(), engine: engine.into(), tables }

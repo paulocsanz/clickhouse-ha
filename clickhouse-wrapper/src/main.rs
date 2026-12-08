@@ -37,7 +37,7 @@ mod tls;
 use anyhow::Result;
 use common::init_logging;
 use config::{Config, Mode};
-use health_server::AppState;
+use health_server::{AppState, Member};
 use replication::{Reconciler, ReplicationState};
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::Ordering;
@@ -132,8 +132,21 @@ async fn run_server(args: &[String]) -> Result<()> {
     let signer = config.tls.as_ref().zip(first).map(|(tls, token)| {
         Arc::new(tls::Signer::new(&config.data_dir, tls.cert_days, token))
     });
+    // `/role` names the first replica, and only while it lags behind no
+    // other: the node a revert to standalone keeps (health_server.rs).
+    let member = match &config.replication {
+        None => Member::Alone,
+        Some(replication) if !replication.join_only => Member::First(client::Client::new(
+            config.http_port,
+            &replication.user,
+            &replication.password,
+        )),
+        Some(_) => Member::Added,
+    };
     let state = Arc::new(
-        AppState::new(config.http_port, replication_state.clone()).with_signer(signer),
+        AppState::new(config.http_port, replication_state.clone())
+            .with_signer(signer)
+            .with_member(member),
     );
     tokio::spawn(health_server::run_forever(config.health_port, state.clone()));
     if let (true, Some(tls), Some(cluster)) = (waits_for_the_first, &config.tls, asks) {

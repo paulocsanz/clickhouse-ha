@@ -92,6 +92,10 @@
           "path": "/health",
           "port": 8080
         },
+        "dataNodeRoleCheck": {
+          "path": "/role",
+          "port": 8080
+        },
         "internalNodeHealthCheck": {
           "path": "/health",
           "port": 8080

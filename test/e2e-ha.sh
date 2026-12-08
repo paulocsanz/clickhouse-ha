@@ -201,6 +201,23 @@ query "$S1" "CREATE DATABASE later ENGINE = Replicated('/clickhouse/databases/la
 check "a database created on one replica appears on the other" eventually 45 \
 	bash -c "[ \"\$(docker exec $S2 clickhouse-client --host localhost --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'later'\")\" = Replicated ]"
 
+echo "== /role names the first replica, and only while it holds everything"
+role_status() { http_status "$1" http://127.0.0.1:8080/role; }
+role_body() { docker exec "$1" wget -qO- --content-on-error http://127.0.0.1:8080/role 2>/dev/null; }
+check "the first replica answers primary" eventually 30 bash -c "[ \"\$(docker exec $S1 wget -qO- http://127.0.0.1:8080/role)\" = '{\"role\":\"primary\"}' ]"
+is "the second answers 503" "$(role_status "$S2")" "503"
+is "as a replica" "$(role_body "$S2")" '{"role":"replica"}'
+query "$S1" "SYSTEM STOP FETCHES app.events"
+query "$S2" "INSERT INTO app.events SELECT number + 5000000, 'unfetched' FROM numbers(3)"
+check "with a part it has not fetched, the first answers 503" eventually 30 bash -c "[ \"\$(docker exec $S1 wget -qO /dev/null -S http://127.0.0.1:8080/role 2>&1 | awk '/^  HTTP\\//{c=\$2} END{print c}')\" = 503 ]"
+grep -q 'table(s) behind the other replicas' <<<"$(role_body "$S1")" &&
+	pass "and says it is behind" || fail "and says it is behind"
+is "while /health stays 200" "$(http_status "$S1" http://127.0.0.1:8080/health)" "200"
+query "$S1" "SYSTEM START FETCHES app.events"
+check "once fetched, it answers primary again" eventually 30 bash -c "[ \"\$(docker exec $S1 wget -qO- http://127.0.0.1:8080/role)\" = '{\"role\":\"primary\"}' ]"
+query "$S2" "ALTER TABLE app.events DELETE WHERE id >= 5000000 SETTINGS mutations_sync = 2"
+check "the rows written meanwhile are gone again on both" eventually 30 count_is "$S1" app.events 100007
+
 echo "== keeper holds the cluster's nodes for the replicas alone"
 keeper_client() { # keeper_client <query> [client args...]: from the second replica, against the first Keeper
 	local q=$1
