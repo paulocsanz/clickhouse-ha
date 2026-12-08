@@ -118,6 +118,8 @@ pub struct BackupConfig {
     pub full_every: u64,
     /// Seconds between incremental backups; `None` takes full backups only.
     pub incremental_every: Option<u64>,
+    /// Seconds a restore can go back; `None` keeps every backup.
+    pub retention: Option<u64>,
     pub credentials: Credentials,
 }
 
@@ -296,11 +298,16 @@ pub fn backup_from(get: &impl Fn(&str) -> Option<String>) -> Result<Option<Backu
         Some(raw) => duration_secs(&raw)?,
         None => Some(3600),
     };
+    let retention = match get("CLICKHOUSE_BACKUP_RETENTION") {
+        Some(raw) => duration_secs(&raw)?,
+        None => Some(7 * 24 * 3600),
+    };
     Ok(Some(BackupConfig {
         location,
         full_every,
         // An incremental that is not more frequent than the full is never due.
         incremental_every: incremental_every.filter(|every| *every < full_every),
+        retention,
         credentials: credentials(get)?,
     }))
 }
@@ -694,6 +701,7 @@ mod tests {
         );
         assert_eq!(backup.full_every, 86400);
         assert_eq!(backup.incremental_every, Some(3600));
+        assert_eq!(backup.retention, Some(7 * 86400));
         assert_eq!(backup.credentials.user, "default");
     }
 
@@ -704,13 +712,22 @@ mod tests {
             ("CLICKHOUSE_BACKUP_PATH", "/prod/ch/"),
             ("CLICKHOUSE_BACKUP_FULL_EVERY", "7d"),
             ("CLICKHOUSE_BACKUP_INCREMENTAL_EVERY", "off"),
+            ("CLICKHOUSE_BACKUP_RETENTION", "30d"),
             ("CLICKHOUSE_USER", "admin"),
         ]);
         let backup = backup_from(&env(&pairs)).unwrap().unwrap();
         assert_eq!(backup.location.path, "prod/ch");
         assert_eq!(backup.full_every, 7 * 86400);
         assert_eq!(backup.incremental_every, None);
+        assert_eq!(backup.retention, Some(30 * 86400));
         assert_eq!(backup.credentials.user, "admin");
+    }
+
+    #[test]
+    fn retention_can_be_turned_off() {
+        let mut pairs = BUCKET.to_vec();
+        pairs.push(("CLICKHOUSE_BACKUP_RETENTION", "off"));
+        assert_eq!(backup_from(&env(&pairs)).unwrap().unwrap().retention, None);
     }
 
     #[test]
@@ -740,6 +757,7 @@ mod tests {
             ("CLICKHOUSE_BACKUP_PATH", "a'b"),
             ("CLICKHOUSE_BACKUP_FULL_EVERY", "off"),
             ("CLICKHOUSE_BACKUP_FULL_EVERY", "soon"),
+            ("CLICKHOUSE_BACKUP_RETENTION", "a week"),
             ("CLICKHOUSE_PASSWORD", ""),
         ] {
             let mut pairs: Vec<_> = BUCKET.iter().filter(|(k, _)| *k != name).copied().collect();

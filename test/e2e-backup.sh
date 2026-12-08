@@ -496,6 +496,51 @@ is "the tables are plain ones" "$(engine_of "$CFULL" app t),$(engine_of "$CFULL"
 check "the user and its grant are there" \
 	docker exec "$CFULL" clickhouse-client --host localhost --user reader --password reader-password --query "SELECT count() FROM app.t"
 
+echo "== backups older than the retention are removed"
+KEEP="$PREFIX-keep"
+# A full backup every 15 s kept for 40 s: the first one is out of reach once a
+# later full backup is 40 s old, about a minute in.
+# shellcheck disable=SC2046
+start "$KEEP" $(bucket_env CLICKHOUSE_BACKUP_) -e CLICKHOUSE_BACKUP_PATH=/keep \
+	-e CLICKHOUSE_BACKUP_FULL_EVERY=15s -e CLICKHOUSE_BACKUP_INCREMENTAL_EVERY=6s \
+	-e CLICKHOUSE_BACKUP_RETENTION=40s
+check "/health answers 200" wait_healthy "$KEEP"
+query "$KEEP" "CREATE TABLE default.k (id UInt64) ENGINE = MergeTree ORDER BY id"
+query "$KEEP" "INSERT INTO default.k SELECT number FROM numbers(3000)"
+check "the first full backup is taken" wait_log "$KEEP" '"kind":"full".*backup: finished\|backup: finished.*"kind":"full"'
+FIRST=$(logs "$KEEP" | grep 'backup: finished' | grep '"kind":"full"' | head -1 | sed -E 's/.*"backup":"([^"]+)".*/\1/')
+check "it is in the list of backups" eventually 30 listed "$FIRST" keep
+check "the log says backups were removed" wait_log "$KEEP" 'backup: expired' 150
+# Stopped, so that what the bucket holds stays put for the checks below.
+docker stop -t 60 "$KEEP" >/dev/null
+is "the files of the first full backup are gone from the bucket" "$(objects "keep/${FIRST%/full}/" | wc -l | tr -d ' ')" "0"
+listed "$FIRST" keep && fail "the list of backups no longer names it" || pass "the list of backups no longer names it"
+LAST=$(finished "$KEEP" full)
+check "the newest full backup is still listed ($LAST)" listed "$LAST" keep
+KEPT=$(docker run --rm --label "$LABEL" --network "$NET" \
+	-e "MC_HOST_m=http://$S3_KEY:$S3_SECRET@$MINIO:9000" quay.io/minio/mc:latest \
+	cat "m/$BUCKET/keep/backups.json" 2>/dev/null)
+FLOOR_NAME=$(sed -E 's/^\{"backups":\[\{"name":"([^"]+)".*/\1/' <<<"$KEPT")
+FLOOR_AT=$(sed -E 's/^\{"backups":\[\{"name":"[^"]+","takenAt":"([^"]+)".*/\1/' <<<"$KEPT")
+[[ "$FLOOR_NAME" == */full && "$FLOOR_NAME" > "$FIRST" ]] &&
+	pass "the list starts at a later full backup ($FLOOR_NAME)" || fail "the list starts at a later full backup ($FLOOR_NAME)"
+OLDEST_FOLDER=$(objects "keep/" | cut -d/ -f1 | grep -v '^backups.json$' | sort -u | head -1)
+is "no folder older than the first one listed is left" "$OLDEST_FOLDER" "${FLOOR_NAME%/full}"
+AT_FLOOR="$PREFIX-at-floor"
+# shellcheck disable=SC2046
+start "$AT_FLOOR" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e CLICKHOUSE_RESTORE_FROM_PATH=/keep \
+	-e "CLICKHOUSE_RECOVERY_TARGET_TIME=$FLOOR_AT"
+check "a restore to the first moment listed finishes" wait_log "$AT_FLOOR" 'restore: finished'
+check "/health answers 200" wait_healthy "$AT_FLOOR"
+is "from that backup" "$(restored_from "$AT_FLOOR")" "$FLOOR_NAME"
+is "with its rows" "$(query "$AT_FLOOR" "SELECT count() FROM default.k")" "3000"
+GONE="$PREFIX-gone"
+# shellcheck disable=SC2046
+start "$GONE" $(bucket_env CLICKHOUSE_RESTORE_FROM_) -e CLICKHOUSE_RESTORE_FROM_PATH=/keep \
+	-e "CLICKHOUSE_RECOVERY_TARGET_TIME=$(moment_of "$FIRST")"
+check "a restore to the moment of the removed backup fails" wait_log "$GONE" 'restore: failed'
+check "and the container stops" eventually 30 stopped_with_error "$GONE"
+
 echo
 if [ "$FAILURES" -eq 0 ]; then
 	echo "all checks passed"

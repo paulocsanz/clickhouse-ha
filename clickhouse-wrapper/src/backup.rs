@@ -36,6 +36,15 @@
 //! fails is tried again under a new name; what it left in the bucket has no
 //! `.backup` file and is not a backup.
 //!
+//! **How long.** A restore can go back `CLICKHOUSE_BACKUP_RETENTION` (a
+//! week). After a backup, the folders older than the newest full backup that
+//! is at least that old are removed: that one is what a restore to the far
+//! end of the week reads, so it stays, with its incrementals. The newest full
+//! backup is never removed, whatever the clock says. A folder leaves the list
+//! of backups first, then loses the manifest of its full backup, and only then
+//! its files: cut short at any point, what is left is not a backup and goes
+//! with the next one.
+//!
 //! **In a cluster** every replica holds all the data, so one backs up for
 //! all: the first one (config.rs), and only while it is not behind the
 //! others.
@@ -95,6 +104,9 @@ const MANIFEST: &str = ".backup";
 /// The longest the bucket may take to list a folder, or to read or write
 /// the list of backups.
 const BUCKET_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest the bucket may take to remove a folder of backups: one object
+/// at a time for the files of a full backup and of its incrementals.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(1800);
 const INCREMENTAL_PREFIX: &str = "incr-";
 /// The object, next to the backups, that lists the complete ones.
 const INDEX: &str = "backups.json";
@@ -386,6 +398,8 @@ trait Bucket {
     async fn list(&self, folder: &str) -> Result<Vec<String>>;
     async fn read(&self, object: &str) -> Result<String>;
     async fn write(&self, object: &str, contents: &str) -> Result<()>;
+    /// Remove an object, or a folder with all that is in it.
+    async fn remove(&self, path: &str, folder: bool) -> Result<()>;
 }
 
 /// A disk of the server, reached with `clickhouse-disks`: it reads the
@@ -403,7 +417,7 @@ impl Disk {
         }
     }
 
-    async fn run(&self, query: &str, input: Option<&str>) -> Result<String> {
+    async fn run(&self, query: &str, input: Option<&str>, timeout: Duration) -> Result<String> {
         let mut child = tokio::process::Command::new("clickhouse-disks")
             .arg("--config-file")
             .arg(&self.server_config)
@@ -425,7 +439,7 @@ impl Disk {
                 .await
                 .context("failed to hand clickhouse-disks its input")?;
         }
-        let output = tokio::time::timeout(BUCKET_TIMEOUT, child.wait_with_output())
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
             .await
             .context("the bucket took too long to answer")?
             .context("failed to run clickhouse-disks")?;
@@ -445,7 +459,7 @@ impl Bucket for Disk {
     async fn list(&self, folder: &str) -> Result<Vec<String>> {
         let folder = if folder.is_empty() { "." } else { folder };
         Ok(self
-            .run(&format!("ls --all {folder}"), None)
+            .run(&format!("ls --all {folder}"), None, BUCKET_TIMEOUT)
             .await?
             .lines()
             .map(|line| line.trim().to_string())
@@ -454,11 +468,23 @@ impl Bucket for Disk {
     }
 
     async fn read(&self, object: &str) -> Result<String> {
-        self.run(&format!("read {object}"), None).await
+        self.run(&format!("read {object}"), None, BUCKET_TIMEOUT)
+            .await
     }
 
     async fn write(&self, object: &str, contents: &str) -> Result<()> {
-        self.run(&format!("write {object}"), Some(contents)).await?;
+        self.run(&format!("write {object}"), Some(contents), BUCKET_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    async fn remove(&self, path: &str, folder: bool) -> Result<()> {
+        let query = if folder {
+            format!("remove --recursive {path}")
+        } else {
+            format!("remove {path}")
+        };
+        self.run(&query, None, REMOVE_TIMEOUT).await?;
         Ok(())
     }
 }
@@ -578,8 +604,33 @@ async fn indexed(bucket: &impl Bucket, root: &[String], known: &Index) -> Result
     Ok(Index { backups })
 }
 
-/// Bring the index of the bucket up to date; the number of backups in it.
-async fn write_index(bucket: &impl Bucket) -> Result<usize> {
+/// The folders a restore no longer needs, oldest first: the ones older than
+/// the newest full backup taken at or before `cutoff`. A restore to `cutoff`
+/// or to any later moment reads that full backup or a later one. With no
+/// full backup that old, nothing is: the newest one always stays.
+fn expired(root: &[String], index: &Index, cutoff: &str) -> Vec<String> {
+    let kept_from = index
+        .backups
+        .iter()
+        .filter_map(|backup| backup.name.strip_suffix(&format!("/{FULL}")))
+        .filter(|chain| *chain <= cutoff)
+        .max();
+    let Some(kept_from) = kept_from else {
+        return Vec::new();
+    };
+    let mut folders: Vec<String> = root
+        .iter()
+        .filter(|name| is_stamp(name) && name.as_str() < kept_from)
+        .cloned()
+        .collect();
+    folders.sort();
+    folders
+}
+
+/// Bring the index of the bucket up to date, without the backups older than
+/// `cutoff` when there is one. The number of backups in it, and the folders
+/// that are now to be removed.
+async fn write_index(bucket: &impl Bucket, cutoff: Option<&str>) -> Result<(usize, Vec<String>)> {
     let root = bucket.list("").await?;
     let known = if root.iter().any(|name| name == INDEX) {
         // One that cannot be read is built again from the bucket.
@@ -587,12 +638,33 @@ async fn write_index(bucket: &impl Bucket) -> Result<usize> {
     } else {
         None
     };
-    let index = indexed(bucket, &root, known.as_ref().unwrap_or(&Index::default())).await?;
+    let mut index = indexed(bucket, &root, known.as_ref().unwrap_or(&Index::default())).await?;
+    let old = cutoff
+        .map(|cutoff| expired(&root, &index, cutoff))
+        .unwrap_or_default();
+    index.backups.retain(|backup| {
+        let chain = backup.name.split('/').next().unwrap_or_default();
+        !old.iter().any(|folder| folder == chain)
+    });
     if known.as_ref() != Some(&index) {
         let contents = serde_json::to_string(&index).context("failed to encode the index")?;
         bucket.write(INDEX, &contents).await?;
     }
-    Ok(index.backups.len())
+    Ok((index.backups.len(), old))
+}
+
+/// Remove folders of backups the index no longer names. The manifest of the
+/// full backup goes first: without it nothing in the folder is a backup,
+/// however far the removal gets.
+async fn remove_folders(bucket: &impl Bucket, folders: &[String]) -> Result<()> {
+    for folder in folders {
+        let full = format!("{folder}/{FULL}");
+        if bucket.list(&full).await?.iter().any(|name| name == MANIFEST) {
+            bucket.remove(&format!("{full}/{MANIFEST}"), false).await?;
+        }
+        bucket.remove(folder, true).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -880,12 +952,36 @@ impl Runner {
     }
 
     /// List the complete backups in the bucket, for whoever asks which
-    /// moments a restore can reach. A list that could not be written is
-    /// written after the next backup; the backups are there either way.
+    /// moments a restore can reach, and remove the ones too old to keep. A
+    /// list that could not be written is written after the next backup, and
+    /// a folder that could not be removed is removed then; the backups a
+    /// restore can use are there either way.
     async fn index(&self) {
-        match write_index(&self.disk).await {
-            Ok(backups) => info!(backups, object = INDEX, "backup: listed"),
-            Err(e) => warn!(error = %format!("{e:#}"), "backup: not listed"),
+        let cutoff = self
+            .backup
+            .retention
+            .map(|keep| stamp(now().saturating_sub(keep)));
+        let old = match write_index(&self.disk, cutoff.as_deref()).await {
+            Ok((backups, old)) => {
+                info!(backups, object = %INDEX, "backup: listed");
+                old
+            }
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "backup: not listed");
+                return;
+            }
+        };
+        if old.is_empty() {
+            return;
+        }
+        match remove_folders(&self.disk, &old).await {
+            Ok(()) => info!(
+                folders = old.len(),
+                oldest = %old[0],
+                newest = %old[old.len() - 1],
+                "backup: expired"
+            ),
+            Err(e) => warn!(error = %format!("{e:#}"), "backup: not expired"),
         }
     }
 
@@ -960,6 +1056,7 @@ mod tests {
             location: location("b"),
             full_every,
             incremental_every,
+            retention: None,
             credentials: credentials(),
         }
     }
@@ -1169,11 +1266,22 @@ mod tests {
     }
 
     /// A bucket as the names in each of its folders, the folders listed so
-    /// far and the index written to it.
+    /// far, the index written to it and what was removed from it, in order.
     struct Listed {
         folders: Vec<(&'static str, Vec<&'static str>)>,
         asked: std::sync::Mutex<Vec<String>>,
         index: std::sync::Mutex<Option<String>>,
+        removed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Listed {
+        fn is_removed(&self, path: &str) -> bool {
+            self.removed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|gone| path == gone || path.starts_with(&format!("{gone}/")))
+        }
     }
 
     #[allow(non_snake_case)]
@@ -1182,6 +1290,7 @@ mod tests {
             folders,
             asked: Default::default(),
             index: Default::default(),
+            removed: Default::default(),
         }
     }
 
@@ -1194,6 +1303,13 @@ mod tests {
                 .find(|(name, _)| *name == folder)
                 .map(|(_, names)| names.iter().map(|n| n.to_string()).collect())
                 .unwrap_or_default();
+            names.retain(|name| {
+                !self.is_removed(&if folder.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{folder}/{name}")
+                })
+            });
             if folder.is_empty() && self.index.lock().unwrap().is_some() {
                 names.push(INDEX.to_string());
             }
@@ -1208,6 +1324,24 @@ mod tests {
         async fn write(&self, object: &str, contents: &str) -> Result<()> {
             assert_eq!(object, INDEX);
             *self.index.lock().unwrap() = Some(contents.to_string());
+            Ok(())
+        }
+
+        async fn remove(&self, path: &str, folder: bool) -> Result<()> {
+            // As the bucket does: what is not there cannot be removed.
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let there = !self.is_removed(path)
+                && self
+                    .folders
+                    .iter()
+                    .any(|(listed, names)| *listed == parent && names.contains(&name));
+            anyhow::ensure!(there, "no such path: {path}");
+            anyhow::ensure!(
+                folder == self.folders.iter().any(|(listed, _)| *listed == path),
+                "{path} is {}a folder",
+                if folder { "not " } else { "" }
+            );
+            self.removed.lock().unwrap().push(path.to_string());
             Ok(())
         }
     }
@@ -1257,7 +1391,7 @@ mod tests {
     #[tokio::test]
     async fn the_index_lists_the_complete_backups_oldest_first() {
         let bucket = bucket();
-        assert_eq!(write_index(&bucket).await.unwrap(), 4);
+        assert_eq!(write_index(&bucket, None).await.unwrap().0, 4);
         let written = bucket.index.lock().unwrap().clone().unwrap();
         assert_eq!(
             written,
@@ -1274,13 +1408,13 @@ mod tests {
                 .map(|backup| backup.name.clone());
             assert_eq!(listed, newest_at(&bucket, stamp).await.unwrap(), "{stamp}");
         }
-        assert_eq!(write_index(&Listed(vec![])).await.unwrap(), 0);
+        assert_eq!(write_index(&Listed(vec![]), None).await.unwrap().0, 0);
     }
 
     #[tokio::test]
     async fn an_index_is_brought_up_to_date_from_its_newest_folder_on() {
         let mut bucket = bucket();
-        write_index(&bucket).await.unwrap();
+        write_index(&bucket, None).await.unwrap();
         // The folder of the 7th is gone, the one of the 8th got another
         // incremental, and the 9th has its full now.
         bucket
@@ -1300,7 +1434,7 @@ mod tests {
             }
         }
         bucket.asked.lock().unwrap().clear();
-        assert_eq!(write_index(&bucket).await.unwrap(), 5);
+        assert_eq!(write_index(&bucket, None).await.unwrap().0, 5);
         let index: Index =
             serde_json::from_str(&bucket.index.lock().unwrap().clone().unwrap()).unwrap();
         let names: Vec<&str> = index.backups.iter().map(|b| b.name.as_str()).collect();
@@ -1329,7 +1463,139 @@ mod tests {
 
         // An index that cannot be read is built again.
         *bucket.index.lock().unwrap() = Some("{".into());
-        assert_eq!(write_index(&bucket).await.unwrap(), 5);
+        assert_eq!(write_index(&bucket, None).await.unwrap().0, 5);
+    }
+
+    /// Three days of backups, and a full that never finished before them.
+    fn week() -> Listed {
+        Listed(vec![
+            (
+                "",
+                vec![
+                    "20261204T000000Z",
+                    "20261205T000000Z",
+                    "20261206T000000Z",
+                    "20261207T000000Z",
+                    "notes",
+                ],
+            ),
+            ("20261204T000000Z", vec!["full"]),
+            ("20261204T000000Z/full", vec!["data"]),
+            ("20261205T000000Z", vec!["full", "incr-20261205T120000Z"]),
+            ("20261205T000000Z/full", vec![".backup", "data"]),
+            ("20261205T000000Z/incr-20261205T120000Z", vec![".backup"]),
+            ("20261206T000000Z", vec!["full", "incr-20261206T120000Z"]),
+            ("20261206T000000Z/full", vec![".backup", "data"]),
+            ("20261206T000000Z/incr-20261206T120000Z", vec![".backup"]),
+            ("20261207T000000Z", vec!["full"]),
+            ("20261207T000000Z/full", vec![".backup", "data"]),
+        ])
+    }
+
+    fn names_in(bucket: &Listed) -> Vec<String> {
+        let index: Index =
+            serde_json::from_str(&bucket.index.lock().unwrap().clone().unwrap()).unwrap();
+        index.backups.into_iter().map(|b| b.name).collect()
+    }
+
+    #[tokio::test]
+    async fn folders_older_than_the_full_a_restore_to_the_cutoff_reads_are_removed() {
+        // The cutoff falls in the 6th: a restore to it reads the full of the
+        // 6th, so the 6th stays whole and what is older goes, the folder
+        // that never held a backup included.
+        let bucket = week();
+        let (backups, old) = write_index(&bucket, Some("20261206T180000Z"))
+            .await
+            .unwrap();
+        assert_eq!(old, ["20261204T000000Z", "20261205T000000Z"]);
+        assert_eq!(backups, 3);
+        assert_eq!(
+            names_in(&bucket),
+            [
+                "20261206T000000Z/full",
+                "20261206T000000Z/incr-20261206T120000Z",
+                "20261207T000000Z/full",
+            ]
+        );
+        // The list stops naming them before anything is removed.
+        assert!(bucket.removed.lock().unwrap().is_empty());
+        remove_folders(&bucket, &old).await.unwrap();
+        assert_eq!(
+            *bucket.removed.lock().unwrap(),
+            [
+                // No manifest to remove in a full that never finished.
+                "20261204T000000Z",
+                "20261205T000000Z/full/.backup",
+                "20261205T000000Z",
+            ]
+        );
+        // Nothing more to do the next time, and the list is left alone.
+        let before = bucket.index.lock().unwrap().clone();
+        let (backups, old) = write_index(&bucket, Some("20261206T180000Z"))
+            .await
+            .unwrap();
+        assert_eq!((backups, old.len()), (3, 0));
+        assert_eq!(*bucket.index.lock().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn the_newest_full_backup_stays_whatever_the_cutoff() {
+        for (cutoff, old) in [
+            // Before every backup: all of them are within reach.
+            ("20261203T000000Z", vec![]),
+            // The 4th never finished: it is not what a restore would read.
+            ("20261204T120000Z", vec![]),
+            ("20261205T000000Z", vec!["20261204T000000Z"]),
+            // A clock far ahead leaves the newest full backup.
+            (
+                "20270101T000000Z",
+                vec!["20261204T000000Z", "20261205T000000Z", "20261206T000000Z"],
+            ),
+        ] {
+            let bucket = week();
+            assert_eq!(
+                write_index(&bucket, Some(cutoff)).await.unwrap().1,
+                old,
+                "{cutoff}"
+            );
+        }
+        // Without a cutoff every backup is kept.
+        let bucket = week();
+        assert_eq!(write_index(&bucket, None).await.unwrap(), (5, vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_removal_cut_short_is_finished_the_next_time() {
+        let bucket = week();
+        let (_, old) = write_index(&bucket, Some("20261206T180000Z"))
+            .await
+            .unwrap();
+        // The manifest of the 5th went, and then the removal stopped.
+        bucket
+            .removed
+            .lock()
+            .unwrap()
+            .push("20261205T000000Z/full/.backup".into());
+        assert_eq!(old.len(), 2);
+        // The folder is still in the bucket and no longer in the list: it is
+        // asked for again, and a restore to the 5th finds no backup in it.
+        let (backups, old) = write_index(&bucket, Some("20261206T180000Z"))
+            .await
+            .unwrap();
+        assert_eq!(backups, 3);
+        assert_eq!(old, ["20261204T000000Z", "20261205T000000Z"]);
+        assert_eq!(newest_at(&bucket, "20261205T180000Z").await.unwrap(), None);
+        remove_folders(&bucket, &old).await.unwrap();
+        assert_eq!(
+            bucket.removed.lock().unwrap()[1..],
+            ["20261204T000000Z", "20261205T000000Z"]
+        );
+        // An index lost at that point is built again without them.
+        *bucket.index.lock().unwrap() = None;
+        assert_eq!(
+            write_index(&bucket, Some("20261206T180000Z")).await.unwrap(),
+            (3, vec![])
+        );
     }
 
     #[test]

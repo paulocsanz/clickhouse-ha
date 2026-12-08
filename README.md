@@ -105,6 +105,7 @@ when that one fails: replication is asynchronous, and a client spread across rep
 | `CLICKHOUSE_BACKUP_PATH` | `/clickhouse` | Folder in the bucket |
 | `CLICKHOUSE_BACKUP_FULL_EVERY` | `24h` | Time between full backups (`s`, `m`, `h`, `d`) |
 | `CLICKHOUSE_BACKUP_INCREMENTAL_EVERY` | `1h` | Time between incrementals; `off` takes full backups only |
+| `CLICKHOUSE_BACKUP_RETENTION` | `7d` | How far back a restore can go; `off` keeps every backup |
 | `CLICKHOUSE_RESTORE_FROM_BUCKET`, `_KEY`, `_SECRET`, `_ENDPOINT`, `_PATH` | none | The bucket to restore from |
 | `CLICKHOUSE_RESTORE_BACKUP` | one of the two with the above | The backup to restore, `<folder>/<backup>` as the source logged it |
 | `CLICKHOUSE_RECOVERY_TARGET_TIME` | one of the two with the above | A moment in UTC (`2026-12-08T01:30:00Z`): the newest complete backup that started at or before it is restored |
@@ -121,6 +122,14 @@ The complete backups are listed, oldest first, in `backups.json` next to them:
 starts and after every backup, and it is what the dashboard reads to show the moments a restore can reach, with
 the source running or not. A list that could not be written logs `backup: not listed` and is written after the
 next backup.
+
+After a backup, the folders older than the newest full backup that is at least `CLICKHOUSE_BACKUP_RETENTION` old
+are removed. That full backup is what a restore to the far end of the retention reads, so it stays with its
+incrementals: the bucket holds a little more than the retention, never less, and the newest full backup is never
+removed. With the defaults that is seven or eight full backups, each the size of the data, plus their
+incrementals. A folder leaves `backups.json` first, then loses the manifest of its full backup, then its files,
+and the log says `backup: expired`; a removal cut short logs `backup: not expired` and is finished after the next
+backup. Nothing else in the bucket is touched.
 
 In a cluster every replica holds all the data, so one backs up for all: the first replica, and only while it is
 not behind the others. The other replicas can carry the same variables; they log that they take no backup. A
