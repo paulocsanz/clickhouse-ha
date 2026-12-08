@@ -116,6 +116,12 @@ role, grant and SQL function; the tables of the server itself (`system`, its log
 `backup: started` and `backup: finished` (or `backup: failed`) with its name. A bucket or folder the service was
 not backing up to before starts with a full backup.
 
+The complete backups are listed, oldest first, in `backups.json` next to them:
+`{"backups":[{"name":"20261207T233000Z/full","takenAt":"2026-12-07T23:30:00Z"}]}`. It is written when the service
+starts and after every backup, and it is what the dashboard reads to show the moments a restore can reach, with
+the source running or not. A list that could not be written logs `backup: not listed` and is written after the
+next backup.
+
 In a cluster every replica holds all the data, so one backs up for all: the first replica, and only while it is
 not behind the others. The other replicas can carry the same variables; they log that they take no backup. A
 service that was backing up and becomes the first replica of a cluster goes on in the same folder.

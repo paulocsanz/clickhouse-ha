@@ -100,6 +100,13 @@ objects() { # objects <prefix>
 		ls -r "m/$BUCKET/$1" 2>/dev/null | awk '{print $NF}'
 }
 
+listed() { # listed <backup> [folder]: the list of backups in the bucket names it
+	docker run --rm --label "$LABEL" --network "$NET" \
+		-e "MC_HOST_m=http://$S3_KEY:$S3_SECRET@$MINIO:9000" quay.io/minio/mc:latest \
+		cat "m/$BUCKET/${2:-clickhouse}/backups.json" 2>/dev/null |
+		grep -q "{\"name\":\"$1\",\"takenAt\":\"$(moment_of "${1#*/incr-}" | sed 's/\.000Z$/Z/')\"}"
+}
+
 # The name of the first incremental the container starts from now on, once
 # it is finished: it holds every row the container has at this moment.
 next_incremental() { # next_incremental <container>
@@ -208,6 +215,7 @@ objects "clickhouse/$FULL/" | grep -qx '.backup' && pass "its manifest is in the
 objects "clickhouse/$FULL/" | grep -q '^data/app/t/' && pass "the table's parts are in the bucket" || fail "the table's parts are in the bucket"
 objects "clickhouse/$FULL/" | grep -q '^data/system/.*_log/' &&
 	fail "the server's log tables are left out" || pass "the server's log tables are left out"
+check "the bucket's list of backups names it, with its moment" eventually 30 listed "$FULL"
 
 echo "== incremental"
 # Rows written after the first backup: whichever incremental comes next has them.
@@ -222,6 +230,8 @@ INCR=$(finished "$SRC" incremental)
 objects "clickhouse/$INCR/" | grep -qx '.backup' && pass "its manifest is in the bucket" || fail "its manifest is in the bucket"
 [ "$(objects "clickhouse/$INCR/" | grep -c '^data/app/t/')" -lt "$(objects "clickhouse/$FULL/" | grep -c '^data/app/t/')" ] &&
 	pass "it uploads less than the full" || fail "it uploads less than the full"
+check "the bucket's list of backups names it too" eventually 30 listed "$INCR"
+check "and still the full before it" listed "$FULL"
 
 echo "== credentials"
 query "$SRC" "SELECT name FROM system.backups" | grep -q "$S3_KEY\|$S3_SECRET" &&
@@ -399,6 +409,7 @@ CLUSTER_INCR=$(next_incremental "$SRC" || true)
 [[ "$CLUSTER_INCR" == "${FULL%/full}"/incr-* ]] &&
 	pass "the first replica goes on with the incrementals of the same folder ($CLUSTER_INCR)" ||
 	fail "the first replica goes on with the incrementals of the same folder ($CLUSTER_INCR)"
+check "and lists it in the bucket" eventually 30 listed "$CLUSTER_INCR"
 check "the second replica says it takes no backup" wait_log "$REPLICA" 'backups are taken by the first replica' 5
 grep -q 'backup: started' <<<"$(logs "$REPLICA")" &&
 	fail "and takes none" || pass "and takes none"
@@ -468,6 +479,7 @@ check "/health answers 200" wait_healthy "$SRC"
 check "the new folder starts with a full backup" wait_log "$SRC" '"kind":"full".*backup: finished\|backup: finished.*"kind":"full"'
 CLUSTER_FULL=$(finished "$SRC" full)
 objects "cluster/$CLUSTER_FULL/" | grep -q '^data/app/t/' && pass "it is in that folder ($CLUSTER_FULL)" || fail "it is in that folder ($CLUSTER_FULL)"
+check "with a list of backups of its own" eventually 30 listed "$CLUSTER_FULL" cluster
 # From system, only what the user created: a replica has tables about Keeper
 # there that a standalone server cannot create.
 OF_THE_SERVER=$(objects "cluster/$CLUSTER_FULL/" | grep '/system/' |

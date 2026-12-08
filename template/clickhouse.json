@@ -80,6 +80,7 @@
           "archiveVarPrefix": "CLICKHOUSE_BACKUP_",
           "recoverVarPrefix": "CLICKHOUSE_RESTORE_FROM_",
           "recoveryTargetTimeVariable": "CLICKHOUSE_RECOVERY_TARGET_TIME",
+          "indexObject": "backups.json",
           "restoreStripVarPrefixes": [
             "CLICKHOUSE_REPLICATION_",
             "CLICKHOUSE_KEEPER_",

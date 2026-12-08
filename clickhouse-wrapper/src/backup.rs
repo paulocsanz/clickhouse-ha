@@ -73,9 +73,11 @@ use crate::process_manager;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn};
 
@@ -90,9 +92,12 @@ const PASS_KEEPER_DIR: &str = "railway-restore-keeper";
 const FULL: &str = "full";
 /// The object that makes a folder in the bucket a backup: written last.
 const MANIFEST: &str = ".backup";
-/// The longest one listing of the bucket may take.
-const LIST_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest the bucket may take to list a folder, or to read or write
+/// the list of backups.
+const BUCKET_TIMEOUT: Duration = Duration::from_secs(120);
 const INCREMENTAL_PREFIX: &str = "incr-";
+/// The object, next to the backups, that lists the complete ones.
+const INDEX: &str = "backups.json";
 const SERVER_DATABASES: &[&str] = &["system", "information_schema", "INFORMATION_SCHEMA"];
 /// The tables of `system` that hold what the user created.
 const ACCESS_TABLES: &[&str] = &[
@@ -375,44 +380,86 @@ fn is_stamp(name: &str) -> bool {
         })
 }
 
-/// The names in a folder of the bucket.
+/// A bucket, as one of the disks the server was given.
 trait Bucket {
+    /// The names in a folder.
     async fn list(&self, folder: &str) -> Result<Vec<String>>;
+    async fn read(&self, object: &str) -> Result<String>;
+    async fn write(&self, object: &str, contents: &str) -> Result<()>;
 }
 
-/// The restore disk, listed with `clickhouse-disks`.
-struct RestoreDisk {
+/// A disk of the server, reached with `clickhouse-disks`: it reads the
+/// server's configuration and needs no server running, nor disturbs one.
+struct Disk {
     server_config: PathBuf,
+    name: &'static str,
 }
 
-impl Bucket for RestoreDisk {
-    async fn list(&self, folder: &str) -> Result<Vec<String>> {
-        let folder = if folder.is_empty() { "." } else { folder };
-        let listing = tokio::process::Command::new("clickhouse-disks")
+impl Disk {
+    fn new(config: &Config, name: &'static str) -> Self {
+        Self {
+            server_config: config.config_d.with_file_name("config.xml"),
+            name,
+        }
+    }
+
+    async fn run(&self, query: &str, input: Option<&str>) -> Result<String> {
+        let mut child = tokio::process::Command::new("clickhouse-disks")
             .arg("--config-file")
             .arg(&self.server_config)
-            .args(["--disk", RESTORE_DISK, "--query"])
-            .arg(format!("ls --all {folder}"))
+            .args(["--disk", self.name, "--query", query])
             .current_dir("/tmp")
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(LIST_TIMEOUT, listing)
+            .spawn()
+            .context("failed to run clickhouse-disks")?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin
+                .write_all(input.as_bytes())
+                .await
+                .context("failed to hand clickhouse-disks its input")?;
+        }
+        let output = tokio::time::timeout(BUCKET_TIMEOUT, child.wait_with_output())
             .await
-            .context("listing the bucket took too long")?
+            .context("the bucket took too long to answer")?
             .context("failed to run clickhouse-disks")?;
         // It reports some failures with a zero exit status.
         let complaint = String::from_utf8_lossy(&output.stderr);
         if let Some(line) = complaint.lines().find(|line| !line.trim().is_empty()) {
-            bail!("listing the bucket failed: {}", line.trim());
+            bail!("the bucket refused `{query}`: {}", line.trim());
         }
         if !output.status.success() {
-            bail!("listing the bucket failed: {}", output.status);
+            bail!("the bucket refused `{query}`: {}", output.status);
         }
-        Ok(String::from_utf8_lossy(&output.stdout)
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+impl Bucket for Disk {
+    async fn list(&self, folder: &str) -> Result<Vec<String>> {
+        let folder = if folder.is_empty() { "." } else { folder };
+        Ok(self
+            .run(&format!("ls --all {folder}"), None)
+            .await?
             .lines()
             .map(|line| line.trim().to_string())
             .filter(|line| !line.is_empty())
             .collect())
+    }
+
+    async fn read(&self, object: &str) -> Result<String> {
+        self.run(&format!("read {object}"), None).await
+    }
+
+    async fn write(&self, object: &str, contents: &str) -> Result<()> {
+        self.run(&format!("write {object}"), Some(contents)).await?;
+        Ok(())
     }
 }
 
@@ -446,6 +493,106 @@ async fn newest_at(bucket: &impl Bucket, stamp: &str) -> Result<Option<String>> 
         return Ok(Some(format!("{chain}/{FULL}")));
     }
     Ok(None)
+}
+
+/// The complete backups of a bucket, oldest first, kept in the bucket next
+/// to them: what tells the moments a restore can reach without a server to
+/// ask, nor a listing of every folder.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Index {
+    backups: Vec<Indexed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Indexed {
+    /// `<folder>/<backup>`, as a restore names it.
+    name: String,
+    /// When it started. A restore to this moment or a later one can use it.
+    #[serde(rename = "takenAt")]
+    taken_at: String,
+}
+
+/// `2026-12-07T23:30:00Z` for the stamp `20261207T233000Z`.
+fn rfc3339(stamp: &str) -> String {
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &stamp[..4],
+        &stamp[4..6],
+        &stamp[6..8],
+        &stamp[9..11],
+        &stamp[11..13],
+        &stamp[13..15]
+    )
+}
+
+/// The index as the bucket should have it now. Only the newest folder `known`
+/// names, and the ones after it, are looked into: an older folder gets no new
+/// backup, and what was complete there stays so while the folder exists.
+async fn indexed(bucket: &impl Bucket, root: &[String], known: &Index) -> Result<Index> {
+    let mut chains: Vec<&String> = root.iter().filter(|name| is_stamp(name)).collect();
+    chains.sort();
+    let chain_of = |name: &str| name.split('/').next().unwrap_or_default().to_string();
+    let newest_known = known.backups.last().map(|backup| chain_of(&backup.name));
+    let settled = |chain: &str| newest_known.as_deref().is_some_and(|newest| chain < newest);
+    let mut backups: Vec<Indexed> = known
+        .backups
+        .iter()
+        .filter(|backup| {
+            let chain = chain_of(&backup.name);
+            settled(&chain) && chains.iter().any(|existing| **existing == chain)
+        })
+        .cloned()
+        .collect();
+    for chain in chains.into_iter().filter(|chain| !settled(chain)) {
+        let mut incrementals: Vec<String> = bucket
+            .list(chain)
+            .await?
+            .into_iter()
+            .filter(|name| name.strip_prefix(INCREMENTAL_PREFIX).is_some_and(is_stamp))
+            .collect();
+        incrementals.sort();
+        let taken = std::iter::once((FULL.to_string(), chain.clone())).chain(
+            incrementals
+                .into_iter()
+                .map(|name| (name.clone(), name[INCREMENTAL_PREFIX.len()..].to_string())),
+        );
+        for (backup, stamp) in taken {
+            let name = format!("{chain}/{backup}");
+            let complete = known.backups.iter().any(|known| known.name == name)
+                || bucket
+                    .list(&name)
+                    .await?
+                    .iter()
+                    .any(|file| file == MANIFEST);
+            if complete {
+                backups.push(Indexed {
+                    name,
+                    taken_at: rfc3339(&stamp),
+                });
+            } else if backup == FULL {
+                // Its incrementals are of no use without it.
+                break;
+            }
+        }
+    }
+    Ok(Index { backups })
+}
+
+/// Bring the index of the bucket up to date; the number of backups in it.
+async fn write_index(bucket: &impl Bucket) -> Result<usize> {
+    let root = bucket.list("").await?;
+    let known = if root.iter().any(|name| name == INDEX) {
+        // One that cannot be read is built again from the bucket.
+        serde_json::from_str(&bucket.read(INDEX).await?).ok()
+    } else {
+        None
+    };
+    let index = indexed(bucket, &root, known.as_ref().unwrap_or(&Index::default())).await?;
+    if known.as_ref() != Some(&index) {
+        let contents = serde_json::to_string(&index).context("failed to encode the index")?;
+        bucket.write(INDEX, &contents).await?;
+    }
+    Ok(index.backups.len())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -534,9 +681,7 @@ async fn restore_pass(
     let backup = match &restore.target {
         RestoreTarget::Backup(name) => name.clone(),
         RestoreTarget::Time { asked, stamp } => {
-            let disk = RestoreDisk {
-                server_config: config.config_d.with_file_name("config.xml"),
-            };
+            let disk = Disk::new(config, RESTORE_DISK);
             let found = newest_at(&disk, stamp).await.and_then(|found| {
                 found.context("the bucket has no complete backup taken at or before that moment")
             });
@@ -641,6 +786,7 @@ pub struct Runner {
     client: Client,
     data_dir: PathBuf,
     backup: BackupConfig,
+    disk: Disk,
     health: Arc<AppState>,
 }
 
@@ -661,6 +807,7 @@ impl Runner {
             ),
             data_dir: config.data_dir.clone(),
             backup,
+            disk: Disk::new(config, BACKUP_DISK),
             health,
         })
     }
@@ -732,6 +879,16 @@ impl Runner {
         Ok(next)
     }
 
+    /// List the complete backups in the bucket, for whoever asks which
+    /// moments a restore can reach. A list that could not be written is
+    /// written after the next backup; the backups are there either way.
+    async fn index(&self) {
+        match write_index(&self.disk).await {
+            Ok(backups) => info!(backups, object = INDEX, "backup: listed"),
+            Err(e) => warn!(error = %format!("{e:#}"), "backup: not listed"),
+        }
+    }
+
     /// Run for the life of the container.
     pub async fn run_forever(self) {
         let retry_after = RETRY_AFTER
@@ -740,7 +897,14 @@ impl Runner {
         let target = self.backup.location.url();
         let mut state = read_json::<State>(&self.data_dir.join(STATE_FILE))
             .filter(|state| state.target == target);
+        // Once at the start too: the bucket may hold backups from before
+        // this image listed them.
+        let mut listed = false;
         loop {
+            if !listed && self.health.ready().await.is_ok() {
+                self.index().await;
+                listed = true;
+            }
             let chain = match due(state.as_ref(), now(), &self.backup) {
                 Due::Wait(secs) => {
                     tokio::time::sleep(Duration::from_secs(secs.clamp(1, MAX_SLEEP))).await;
@@ -756,7 +920,10 @@ impl Runner {
                 continue;
             }
             match self.back_up(chain).await {
-                Ok(next) => state = Some(next),
+                Ok(next) => {
+                    state = Some(next);
+                    self.index().await;
+                }
                 Err(e) => {
                     error!(error = %format!("{e:#}"), "backup: failed");
                     tokio::time::sleep(Duration::from_secs(retry_after)).await;
@@ -1001,17 +1168,47 @@ mod tests {
         assert_eq!(restore_state(dir.path(), Some(&at)), RestoreState::Done);
     }
 
-    /// A bucket as the names in each of its folders.
-    struct Listed(Vec<(&'static str, Vec<&'static str>)>);
+    /// A bucket as the names in each of its folders, the folders listed so
+    /// far and the index written to it.
+    struct Listed {
+        folders: Vec<(&'static str, Vec<&'static str>)>,
+        asked: std::sync::Mutex<Vec<String>>,
+        index: std::sync::Mutex<Option<String>>,
+    }
+
+    #[allow(non_snake_case)]
+    fn Listed(folders: Vec<(&'static str, Vec<&'static str>)>) -> Listed {
+        Listed {
+            folders,
+            asked: Default::default(),
+            index: Default::default(),
+        }
+    }
 
     impl Bucket for Listed {
         async fn list(&self, folder: &str) -> Result<Vec<String>> {
-            Ok(self
-                .0
+            self.asked.lock().unwrap().push(folder.to_string());
+            let mut names: Vec<String> = self
+                .folders
                 .iter()
                 .find(|(name, _)| *name == folder)
                 .map(|(_, names)| names.iter().map(|n| n.to_string()).collect())
-                .unwrap_or_default())
+                .unwrap_or_default();
+            if folder.is_empty() && self.index.lock().unwrap().is_some() {
+                names.push(INDEX.to_string());
+            }
+            Ok(names)
+        }
+
+        async fn read(&self, object: &str) -> Result<String> {
+            assert_eq!(object, INDEX);
+            self.index.lock().unwrap().clone().context("no such object")
+        }
+
+        async fn write(&self, object: &str, contents: &str) -> Result<()> {
+            assert_eq!(object, INDEX);
+            *self.index.lock().unwrap() = Some(contents.to_string());
+            Ok(())
         }
     }
 
@@ -1055,6 +1252,84 @@ mod tests {
             );
         }
         assert_eq!(newest_at(&Listed(vec![]), "20261209T120000Z").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_index_lists_the_complete_backups_oldest_first() {
+        let bucket = bucket();
+        assert_eq!(write_index(&bucket).await.unwrap(), 4);
+        let written = bucket.index.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            written,
+            r#"{"backups":[{"name":"20261207T000000Z/full","takenAt":"2026-12-07T00:00:00Z"},{"name":"20261207T000000Z/incr-20261207T010000Z","takenAt":"2026-12-07T01:00:00Z"},{"name":"20261208T000000Z/full","takenAt":"2026-12-08T00:00:00Z"},{"name":"20261208T000000Z/incr-20261208T010000Z","takenAt":"2026-12-08T01:00:00Z"}]}"#
+        );
+        // What a restore to a moment finds is the last one listed at or
+        // before it.
+        let index: Index = serde_json::from_str(&written).unwrap();
+        for stamp in ["20261207T005959Z", "20261207T230000Z", "20261209T120000Z"] {
+            let listed = index
+                .backups
+                .iter()
+                .rfind(|backup| backup.taken_at <= rfc3339(stamp))
+                .map(|backup| backup.name.clone());
+            assert_eq!(listed, newest_at(&bucket, stamp).await.unwrap(), "{stamp}");
+        }
+        assert_eq!(write_index(&Listed(vec![])).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_index_is_brought_up_to_date_from_its_newest_folder_on() {
+        let mut bucket = bucket();
+        write_index(&bucket).await.unwrap();
+        // The folder of the 7th is gone, the one of the 8th got another
+        // incremental, and the 9th has its full now.
+        bucket
+            .folders
+            .retain(|(name, _)| !name.starts_with("20261207T000000Z"));
+        bucket.folders[0]
+            .1
+            .retain(|name| *name != "20261207T000000Z");
+        bucket
+            .folders
+            .push(("20261208T000000Z/incr-20261208T020000Z", vec![".backup"]));
+        for (name, names) in bucket.folders.iter_mut() {
+            match *name {
+                "20261208T000000Z" => names.push("incr-20261208T020000Z"),
+                "20261209T000000Z/full" => names.push(".backup"),
+                _ => {}
+            }
+        }
+        bucket.asked.lock().unwrap().clear();
+        assert_eq!(write_index(&bucket).await.unwrap(), 5);
+        let index: Index =
+            serde_json::from_str(&bucket.index.lock().unwrap().clone().unwrap()).unwrap();
+        let names: Vec<&str> = index.backups.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "20261208T000000Z/full",
+                "20261208T000000Z/incr-20261208T010000Z",
+                "20261208T000000Z/incr-20261208T020000Z",
+                "20261209T000000Z/full",
+                "20261209T000000Z/incr-20261209T010000Z",
+            ]
+        );
+        // A backup the index already names is not looked at again.
+        assert_eq!(
+            *bucket.asked.lock().unwrap(),
+            [
+                "",
+                "20261208T000000Z",
+                "20261208T000000Z/incr-20261208T020000Z",
+                "20261209T000000Z",
+                "20261209T000000Z/full",
+                "20261209T000000Z/incr-20261209T010000Z",
+            ]
+        );
+
+        // An index that cannot be read is built again.
+        *bucket.index.lock().unwrap() = Some("{".into());
+        assert_eq!(write_index(&bucket).await.unwrap(), 5);
     }
 
     #[test]
