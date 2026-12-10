@@ -80,6 +80,11 @@ What turning replication on does to a server that has data, with no query from y
   included: a table created on one replica exists on all of them.
 - Every `MergeTree`-family table becomes its `Replicated` form, in place, at the first start with replication on.
   The rows stay where they are; a new replica fetches them.
+- The conversion takes as long as the table has parts: the server moves every part to `detached/` and attaches
+  them back one by one (1,000 parts took 20 to 40 seconds on a laptop). `/health` answers 503 until the last one is
+  back. A server stopped in the middle does not resume by itself and would come back with part of the rows; the
+  wrapper keeps a record on the volume (`railway-conversions-pending`) and, at the next start, attaches what was
+  left, with `/health` at 503 until every row is back.
 - Tables of other engines (`Log`, `Join`, ...) cannot replicate: each replica has the table, only the first one
   has the rows.
 - `CREATE TABLE ... ENGINE = MergeTree` in a replicated database is refused for `CLICKHOUSE_USER`, because the table

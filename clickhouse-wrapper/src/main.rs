@@ -14,6 +14,8 @@
 //!   5. With replication on, declare the databases on the volume replicated
 //!      (replication.rs) and write the Keeper and replica settings. With it
 //!      off, declare any replicated database on the volume standalone again.
+//!      A table conversion that was stopped halfway is finished once the
+//!      server answers (conversion.rs); `/health` is 503 until then.
 //!   6. With a bucket set, declare it to the server as a backup disk
 //!      (backup.rs).
 //!   7. Start the health server (/health, /role), 503 until the server answers.
@@ -25,6 +27,7 @@
 mod backup;
 mod client;
 mod config;
+mod conversion;
 mod edge;
 mod health_server;
 mod keeper;
@@ -40,7 +43,7 @@ use config::{Config, Mode};
 use health_server::{AppState, Member};
 use replication::{Reconciler, ReplicationState};
 use std::os::unix::process::CommandExt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::error;
@@ -122,6 +125,10 @@ async fn run_server(args: &[String]) -> Result<()> {
             replication::revert_offline(&config.data_dir)?;
         }
     }
+    // After the flags of this start are written or called off: the tables
+    // whose conversion is not known to be complete (conversion.rs).
+    let unfinished = conversion::prepare(&config.data_dir)?;
+    let converting = Arc::new(AtomicBool::new(!unfinished.is_empty()));
     server_config::write(&config, tls_files.as_ref())?;
     backup::write_disks(&config)?;
 
@@ -146,7 +153,8 @@ async fn run_server(args: &[String]) -> Result<()> {
     let state = Arc::new(
         AppState::new(config.http_port, replication_state.clone())
             .with_signer(signer)
-            .with_member(member),
+            .with_member(member)
+            .with_conversion(converting.clone()),
     );
     tokio::spawn(health_server::run_forever(config.health_port, state.clone()));
     if let (true, Some(tls), Some(cluster)) = (waits_for_the_first, &config.tls, asks) {
@@ -170,6 +178,12 @@ async fn run_server(args: &[String]) -> Result<()> {
     if let (Some(replication), Some(replication_state)) = (&config.replication, replication_state) {
         let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state);
         tokio::spawn(reconciler.run_forever());
+    }
+
+    if !unfinished.is_empty() {
+        let (user, password) = config::server_credentials(config.replication.as_ref());
+        let client = client::Client::new(config.http_port, &user, &password);
+        tokio::spawn(conversion::Finisher::new(client, &config.data_dir, unfinished, converting).run());
     }
 
     if let Some(runner) = backup::Runner::new(&config, state.clone()) {

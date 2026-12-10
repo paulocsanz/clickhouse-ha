@@ -30,7 +30,7 @@ use axum::{
     Json, Router,
 };
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
@@ -49,6 +49,8 @@ pub struct AppState {
     /// `Some` on the first replica of a cluster.
     signer: Option<Arc<Signer>>,
     member: Member,
+    /// True while a table conversion is unfinished (conversion.rs).
+    converting: Arc<AtomicBool>,
 }
 
 /// Which node this is, for `/role`.
@@ -81,6 +83,7 @@ impl AppState {
             keeper: false,
             signer: None,
             member: Member::Alone,
+            converting: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -92,6 +95,10 @@ impl AppState {
         Self { member, ..self }
     }
 
+    pub fn with_conversion(self, converting: Arc<AtomicBool>) -> Self {
+        Self { converting, ..self }
+    }
+
     pub fn keeper() -> Self {
         Self { keeper: true, ..Self::new(0, None) }
     }
@@ -101,6 +108,10 @@ impl AppState {
             return crate::keeper::probe().await;
         }
         self.server_ready().await?;
+        // A table that is being converted holds only part of its rows.
+        if self.converting.load(Ordering::Relaxed) {
+            return Err("converting tables");
+        }
         match &self.replication {
             Some(replication) => replication.ready(),
             None => Ok(()),

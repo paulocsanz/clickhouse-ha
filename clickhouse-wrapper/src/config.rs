@@ -555,6 +555,22 @@ fn replication_from_env() -> Result<ReplicationConfig> {
     })
 }
 
+/// The user the wrapper queries its own server as: the replication one, or
+/// with replication off what the server was started with.
+pub fn server_credentials(replication: Option<&ReplicationConfig>) -> (String, String) {
+    if let Some(replication) = replication {
+        return (replication.user.clone(), replication.password.clone());
+    }
+    let non_empty = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let password = non_empty("CLICKHOUSE_PASSWORD")
+        .or_else(|| {
+            let path = non_empty("CLICKHOUSE_PASSWORD_FILE")?;
+            Some(std::fs::read_to_string(path).ok()?.trim_end_matches(['\n', '\r']).to_string())
+        })
+        .unwrap_or_default();
+    (non_empty("CLICKHOUSE_USER").unwrap_or_else(|| "default".to_string()), password)
+}
+
 /// `host:port,host:port` into pairs; the port defaults to Keeper's 9181.
 pub fn keeper_hosts(raw: &str) -> Result<Vec<(String, u16)>> {
     list(raw)

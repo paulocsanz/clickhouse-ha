@@ -397,6 +397,47 @@ query "$S2" "INSERT INTO app.t VALUES (1), (2), (3)"
 check "rows written on one reach the other" eventually 30 count_is "$S1" app.t 3
 check "the join-only node ends with a certificate the first signed" eventually 150 served_verifies "$S1" ca.crt "$S2" 8443
 
+echo "== the server is killed while it converts a table with many parts"
+docker ps -aq --filter "label=$LABEL" --filter "name=$PREFIX-s" | xargs -r docker rm -f >/dev/null
+docker rm -f "$K1" "$K2" "$K3" >/dev/null
+docker volume ls -q --filter "label=$LABEL" | xargs -r docker volume rm >/dev/null
+keeper "$K1"
+keeper "$K2"
+keeper "$K3"
+run "$S1" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_DB=app
+check "a standalone server is healthy" wait_healthy "$S1"
+query "$S1" "CREATE TABLE app.many (id UInt32, v String) ENGINE = MergeTree PARTITION BY id ORDER BY id"
+query "$S1" "INSERT INTO app.many SELECT number, 'x' FROM numbers(600) SETTINGS max_partitions_per_insert_block = 0"
+MANY_DIR=$(query "$S1" "SELECT data_paths[1] FROM system.tables WHERE database = 'app' AND name = 'many'")
+docker stop -t 60 "$S1" >/dev/null
+docker rm "$S1" >/dev/null
+replica "$S1"
+# The server moves every part to detached/ and attaches them back one by one.
+killed=no
+for _ in $(seq 1 600); do
+	read -r detached attached < <(docker exec "$S1" sh -c \
+		"echo \$(ls ${MANY_DIR}detached 2>/dev/null | wc -l) \$(ls -d ${MANY_DIR}*/ 2>/dev/null | grep -vc /detached/)" 2>/dev/null)
+	if [ "${detached:-0}" -gt 0 ] && [ "${attached:-0}" -ge 100 ]; then
+		docker kill -s KILL "$S1" >/dev/null
+		killed=yes
+		break
+	fi
+done
+is "it was killed with parts still in detached/" "$killed" "yes"
+docker start "$S1" >/dev/null
+check "/health answers 200 again" wait_healthy "$S1" 240
+is "and by then every row is back" "$(query "$S1" "SELECT count(), sum(id) FROM app.many" | tr '\t' ' ')" "600 179700"
+is "nothing of the table is left in detached/" "$(query "$S1" "SELECT count() FROM system.detached_parts WHERE table = 'many'")" "0"
+is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
+S1_LOG=$(docker logs "$S1" 2>&1)
+grep -q 'a conversion was stopped halfway' <<<"$S1_LOG" &&
+	pass "the log says a conversion was stopped halfway" ||
+	fail "the log says a conversion was stopped halfway"
+is "the record of unfinished conversions is gone" "$(docker exec "$S1" sh -c 'ls /var/lib/clickhouse/railway-conversions-pending 2>/dev/null | wc -l')" "0"
+member "$S2"
+check "a new replica is healthy" wait_healthy "$S2"
+check "and has every row" eventually 60 count_is "$S2" app.many 600
+
 echo
 if [ "$FAILURES" -eq 0 ]; then
 	echo "all scenarios passed"

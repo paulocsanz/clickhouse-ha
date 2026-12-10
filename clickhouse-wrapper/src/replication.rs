@@ -21,6 +21,9 @@
 //! - A database Keeper knows and this node lacks is created here; its tables
 //!   and their rows follow from the other replicas.
 //!
+//! The server does not resume a table conversion it is stopped in the middle
+//! of; `conversion.rs` records the tables flagged here and finishes them.
+//!
 //! Tables that are not `MergeTree` (`Log`, `Memory`, `Join`...) have no
 //! replicated form: they keep their rows on the node that had them.
 //!
@@ -33,6 +36,7 @@
 
 use crate::client::Client;
 use crate::config::ReplicationConfig;
+use crate::conversion::{self, CONVERT_FLAG};
 use crate::server_config::KEEPER_DATABASES;
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
@@ -42,7 +46,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-const CONVERT_FLAG: &str = "convert_to_replicated";
 const SYSTEM_DATABASES: &[&str] = &["system", "information_schema", "INFORMATION_SCHEMA"];
 
 /// A database name the wrapper will put in a Keeper path and in a query.
@@ -177,9 +180,10 @@ pub fn revert_offline(data_dir: &Path) -> Result<Vec<String>> {
                 let Ok(table_sql) = std::fs::read_to_string(&table_path) else {
                     continue;
                 };
-                // The server drops the flag only once a conversion is
-                // complete: one that died halfway leaves the table rewritten
-                // and still flagged.
+                // A flag still there is a conversion asked for and not
+                // begun, or one the server could not start for lack of
+                // Keeper: called off. One stopped after the flag was dropped
+                // is finished by conversion.rs.
                 if let Some(uuid) = table_uuid(&table_sql) {
                     let flag = data_dir.join("store").join(&uuid[..3]).join(uuid).join(CONVERT_FLAG);
                     if flag.exists() {
@@ -271,6 +275,9 @@ fn flag_tables(data_dir: &Path, tables_dir: &Path) -> Result<usize> {
             warn!(table = %path.display(), "no data directory for the table; left unreplicated");
             continue;
         }
+        // Recorded first: the server does not resume a conversion it was
+        // stopped in the middle of (conversion.rs).
+        conversion::note(data_dir, uuid)?;
         let flag = table_dir.join(CONVERT_FLAG);
         std::fs::write(&flag, b"")
             .with_context(|| format!("failed to write {}", flag.display()))?;
