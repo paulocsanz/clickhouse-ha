@@ -652,7 +652,8 @@ mod tests {
         std::fs::remove_file(data.join("metadata/broken/odd.sql")).unwrap();
         let mut reverted = revert_offline(data).unwrap();
         reverted.sort();
-        // `app` may or may not have been done before the error, by directory order.
+        // `app` and `plain` may or may not have been done before the error,
+        // by directory order.
         assert!(reverted.contains(&"broken".to_string()));
         assert_eq!(
             std::fs::read_to_string(data.join("metadata/app.sql")).unwrap(),
@@ -661,7 +662,6 @@ mod tests {
         assert!(std::fs::read_to_string(data.join("metadata/app/events.sql")).unwrap().contains("\nENGINE = MergeTree()\n"));
         assert_eq!(std::fs::read_to_string(data.join("metadata/app/pending.sql")).unwrap(), TABLE);
         assert!(!data.join("store/388").join(uuid).join(CONVERT_FLAG).exists());
-        assert!(reverted.contains(&"plain".to_string()));
         assert!(std::fs::read_to_string(data.join("metadata/plain/halfway.sql")).unwrap().contains("\nENGINE = MergeTree()\n"));
         assert!(!data.join("store/4c4").join(other).join(CONVERT_FLAG).exists());
         assert_eq!(std::fs::read_to_string(data.join("metadata/plain.sql")).unwrap(), "ATTACH DATABASE _ UUID 'c'\nENGINE = Atomic\n");
