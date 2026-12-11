@@ -75,19 +75,6 @@
           "password": "CLICKHOUSE_PASSWORD",
           "database": "CLICKHOUSE_DB",
           "passwordReset": "redeploy"
-        },
-        "backup": {
-          "templateCode": "kkLr9X",
-          "archiveVarPrefix": "CLICKHOUSE_BACKUP_",
-          "recoverVarPrefix": "CLICKHOUSE_RESTORE_FROM_",
-          "recoveryTargetTimeVariable": "CLICKHOUSE_RECOVERY_TARGET_TIME",
-          "indexObject": "backups.json",
-          "restoreStripVarPrefixes": [
-            "CLICKHOUSE_REPLICATION_",
-            "CLICKHOUSE_KEEPER_",
-            "CLICKHOUSE_INTERSERVER_",
-            "CLICKHOUSE_REPLICA_"
-          ]
         }
       },
       "haTemplateCode": "M1K77A"
