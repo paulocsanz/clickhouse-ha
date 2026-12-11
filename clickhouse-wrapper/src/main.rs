@@ -16,15 +16,9 @@
 //!      off, declare any replicated database on the volume standalone again.
 //!      A table conversion that was stopped halfway is finished once the
 //!      server answers (conversion.rs); `/health` is 503 until then.
-//!   6. With a bucket set, declare it to the server as a backup disk
-//!      (backup.rs).
-//!   7. Start the health server (/health, /role), 503 until the server answers.
-//!   8. With a restore asked for and not yet done on this volume, run it:
-//!      a server of its own that is stopped again (backup.rs).
-//!   9. Spawn the upstream entrypoint and supervise it. With a bucket to
-//!      back up to, take backups on schedule.
+//!   6. Start the health server (/health, /role), 503 until the server answers.
+//!   7. Spawn the upstream entrypoint and supervise it.
 
-mod backup;
 mod client;
 mod config;
 mod conversion;
@@ -130,7 +124,6 @@ async fn run_server(args: &[String]) -> Result<()> {
     let unfinished = conversion::prepare(&config.data_dir)?;
     let converting = Arc::new(AtomicBool::new(!unfinished.is_empty()));
     server_config::write(&config, tls_files.as_ref())?;
-    backup::write_disks(&config)?;
 
     let replication_state = config
         .replication
@@ -170,11 +163,6 @@ async fn run_server(args: &[String]) -> Result<()> {
         ));
     }
 
-    if backup::restore_if_asked(&config, args, &state).await? {
-        // The restore ran next to a Keeper of its own, so a table that was
-        // replicated where the backup was taken came back replicated.
-        replication::revert_offline(&config.data_dir)?;
-    }
     if let (Some(replication), Some(replication_state)) = (&config.replication, replication_state) {
         let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state);
         tokio::spawn(reconciler.run_forever());
@@ -184,10 +172,6 @@ async fn run_server(args: &[String]) -> Result<()> {
         let (user, password) = config::server_credentials(config.replication.as_ref());
         let client = client::Client::new(config.http_port, &user, &password);
         tokio::spawn(conversion::Finisher::new(client, &config.data_dir, unfinished, converting).run());
-    }
-
-    if let Some(runner) = backup::Runner::new(&config, state.clone()) {
-        tokio::spawn(runner.run_forever());
     }
 
     let child = process_manager::spawn_server(args, config.replication.is_some())?;

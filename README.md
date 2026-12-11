@@ -132,67 +132,6 @@ A replica reports unhealthy while it is joining or more than `CLICKHOUSE_MAX_REP
 behind, so the edge does not send it clients. The edge keeps every client on one replica and moves to the next
 when that one fails: replication is asynchronous, and a client spread across replicas could miss its own write.
 
-## Backup to a bucket
-
-| Variable | Default | |
-|---|---|---|
-| `CLICKHOUSE_BACKUP_BUCKET`, `_KEY`, `_SECRET`, `_ENDPOINT` | none | The bucket. With `CLICKHOUSE_BACKUP_BUCKET` set, backups are on |
-| `CLICKHOUSE_BACKUP_PATH` | `/clickhouse` | Folder in the bucket |
-| `CLICKHOUSE_BACKUP_FULL_EVERY` | `24h` | Time between full backups (`s`, `m`, `h`, `d`) |
-| `CLICKHOUSE_BACKUP_INCREMENTAL_EVERY` | `1h` | Time between incrementals; `off` takes full backups only |
-| `CLICKHOUSE_BACKUP_RETENTION` | `7d` | How far back a restore can go; `off` keeps every backup |
-| `CLICKHOUSE_RESTORE_FROM_BUCKET`, `_KEY`, `_SECRET`, `_ENDPOINT`, `_PATH` | none | The bucket to restore from |
-| `CLICKHOUSE_RESTORE_BACKUP` | one of the two with the above | The backup to restore, `<folder>/<backup>` as the source logged it |
-| `CLICKHOUSE_RECOVERY_TARGET_TIME` | one of the two with the above | A moment in UTC (`2026-12-08T01:30:00Z`): the newest complete backup that started at or before it is restored |
-
-A full backup and its incrementals share a folder named after the time of the full
-(`20261207T233000Z/full`, `20261207T233000Z/incr-20261208T003000Z`). Each incremental holds what changed since the
-full of its folder, so a restore reads two backups at most. The backup has every database, view, dictionary, user,
-role, grant and SQL function; the tables of the server itself (`system`, its logs) are left out. Every backup logs
-`backup: started` and `backup: finished` (or `backup: failed`) with its name. A bucket or folder the service was
-not backing up to before starts with a full backup.
-
-The complete backups are listed, oldest first, in `backups.json` next to them:
-`{"backups":[{"name":"20261207T233000Z/full","takenAt":"2026-12-07T23:30:00Z"}]}`. It is written when the service
-starts and after every backup, and it is what the dashboard reads to show the moments a restore can reach, with
-the source running or not. A list that could not be written logs `backup: not listed` and is written after the
-next backup.
-
-After a backup, the folders older than the newest full backup that is at least `CLICKHOUSE_BACKUP_RETENTION` old
-are removed. That full backup is what a restore to the far end of the retention reads, so it stays with its
-incrementals: the bucket holds a little more than the retention, never less, and the newest full backup is never
-removed. With the defaults that is seven or eight full backups, each the size of the data, plus their
-incrementals. A folder leaves `backups.json` first, then loses the manifest of its full backup, then its files,
-and the log says `backup: expired`; a removal cut short logs `backup: not expired` and is finished after the next
-backup. Nothing else in the bucket is touched.
-
-In a cluster every replica holds all the data, so one backs up for all: the first replica, and only while it is
-not behind the others. The other replicas can carry the same variables; they log that they take no backup. A
-service that was backing up and becomes the first replica of a cluster goes on in the same folder.
-
-A restore is for a new standalone service with an empty volume: set the `CLICKHOUSE_RESTORE_FROM_*` variables and
-either the name of the backup or a moment. A moment restores to the last backup before it, so to the hour with the
-default schedule, not to the second. A restore that cannot be done (a moment before the first backup, a backup
-that does not exist, a bucket that does not answer) logs `restore: failed` with the reason and the container stops
-with an error: a service asked to restore never starts empty. The
-variables mirror the backup ones (`CLICKHOUSE_BACKUP_X` on the source is `CLICKHOUSE_RESTORE_FROM_X` on the new
-service), which is the shape the platform's point-in-time restore stages. It runs before the service starts for good and logs `restore: finished` or
-`restore: failed`; a marker on the volume keeps a restart from running it again. The backup of a cluster restores
-the same way: the tables come back with their plain engines (`ReplicatedMergeTree` as `MergeTree`) in plain
-databases, and the service can be made a cluster afterwards like any other. For that, the restore runs in a server
-of its own with a Keeper inside it; when it ends both are stopped and the service starts for good, so connections
-made during the restore are closed once. `/health` answers 200 during the restore, so a long one does not fail the
-deployment. An interrupted restore is not resumed.
-
-The bucket credentials go to a configuration file only the server reads, never into a query. A bucket the server
-cannot reach does not stop the database: the backup fails and is tried again. A restore that cannot be configured
-does stop it.
-
-Not covered: a restore into a service with replication on (it logs that none is run; restore into a standalone
-service, then add the replicas); a backup while the first replica is down, since no other replica takes over;
-what exists on another replica only, such as a user created there (users are not replicated); deleting old backups
-from the bucket.
-
 ## Build and test
 
 ```bash
@@ -207,15 +146,9 @@ test/e2e.sh
 test/e2e-ha.sh
 ```
 
-```bash
-test/e2e-backup.sh
-```
-
 `CLICKHOUSE_VERSION` (build argument, default `26.8`) picks the upstream tag. The e2e builds the image and runs
 every scenario against real containers; it removes what it creates. `e2e-ha.sh` does the same for a cluster: Keeper,
 a standalone server with data turned into a replica, more replicas, the edge, and a node of each kind dying.
-`e2e-backup.sh` backs a server up to a MinIO bucket and restores other servers from it, then does the same with
-that server as the first replica of a cluster.
 
 ## Not done yet
 
@@ -227,7 +160,6 @@ that server as the first replica of a cluster.
 - A replica follows a replaced cluster CA only when its certificate is next due (see "One CA for the cluster").
 - Changing the number of Keeper nodes.
 - Recovery when every Keeper volume is lost.
-- Deleting old backups from the bucket, and a replica that takes over the backups when the first one is down.
 - Live password rotation (`POST /credentials/rotate`).
 - Retention for the `system.*_log` tables. Upstream keeps most of them forever; their growth on a small volume has
   not been measured yet.
