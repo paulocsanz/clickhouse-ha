@@ -165,9 +165,10 @@ standalone server ran. Run both suites with `IMAGE` built on a version before pu
 
 | Upstream | Standalone suite | Cluster suite |
 |---|---|---|
-| 26.8, 26.3, 25.8 | passes | passes |
-| 25.12 | passes | passed up to the last scenario when the run was cut; not repeated yet |
-| 24.x | two TLS checks fail | cannot work: no `SYSTEM RESTORE DATABASE REPLICA` (a syntax error there), and Keeper wants `/var/lib/clickhouse-keeper` |
+| 26.1 to 26.11 | passes | passes |
+| 25.8 to 25.12 | passes | passes |
+| 25.1 to 25.7 | passes (run on 25.7) | cannot work: no `SYSTEM RESTORE DATABASE REPLICA` (a syntax error there; it came with 25.8). The image build fails on these |
+| 24.x | two TLS checks fail | cannot work: the same, and Keeper wants `/var/lib/clickhouse-keeper` |
 | 23.x | not run | cannot work: no `convert_to_replicated` either (it came with 24.2) |
 
 What differs before 26, and the wrapper handles: a server that starts with a `Replicated` database Keeper has

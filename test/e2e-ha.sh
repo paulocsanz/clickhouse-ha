@@ -192,7 +192,7 @@ is "the default database is replicated too" "$(query "$S1" "SELECT engine FROM s
 is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
 is "the replica is named after the service id" "$(query "$S1" "SELECT DISTINCT replica_name FROM system.replicas")" "id-$S1"
 check "a table that would not replicate is refused" \
-	bash -c "docker exec $S1 clickhouse-client --host localhost --password $PASSWORD --query 'CREATE TABLE app.plain (x UInt8) ENGINE = MergeTree ORDER BY x' 2>&1 | grep -q 'Only tables with a Replicated engine'"
+	bash -c "docker exec $S1 clickhouse-client --host localhost --password $PASSWORD --query 'CREATE TABLE app.plain (x UInt8) ENGINE = MergeTree ORDER BY x' 2>&1 | grep -q 'are allowed in a Replicated database'"
 docker exec "$S1" stat -c '%a %U' /etc/clickhouse-server/config.d/railway.xml | grep -q '^640 clickhouse$' &&
 	pass "the drop-in with the cluster credentials is not world-readable" ||
 	fail "the drop-in with the cluster credentials is not world-readable"
