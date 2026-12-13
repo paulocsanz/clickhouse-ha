@@ -133,7 +133,10 @@ services = {
                 "options": [1, 2],
                 "defaultValue": 2,
             },
-            "supportedImageMajorVersions": [26],
+            # 25.8 is the first release with SYSTEM RESTORE DATABASE REPLICA,
+            # which the conversion relies on. The image build checks the same.
+            "supportedImageMajorVersions": [25, 26],
+            "minimumImageMinorVersion": "25.8",
             "pinToMinorVersion": True,
         },
     ),

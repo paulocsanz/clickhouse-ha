@@ -171,6 +171,9 @@ standalone server ran. Run both suites with `IMAGE` built on a version before pu
 | 24.x | two TLS checks fail | cannot work: the same, and Keeper wants `/var/lib/clickhouse-keeper` |
 | 23.x | not run | cannot work: no `convert_to_replicated` either (it came with 24.2) |
 
+The template's conversion gate says the same (`template/build-ha.py`): majors 25 and 26, from 25.8 on. A service
+on an older image is refused before anything is created, with the version to update to.
+
 What differs before 26, and the wrapper handles: a server that starts with a `Replicated` database Keeper has
 never seen creates the database's path there itself, empty (so "in Keeper" means "has a replica registered");
 `system.database_replicas` came with 25.9 (`/role` reads the same two pointers from Keeper without it); a conversion

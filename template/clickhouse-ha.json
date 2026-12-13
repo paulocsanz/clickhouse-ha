@@ -138,8 +138,10 @@
           "defaultValue": 2
         },
         "supportedImageMajorVersions": [
+          25,
           26
         ],
+        "minimumImageMinorVersion": "25.8",
         "pinToMinorVersion": true
       }
     },
