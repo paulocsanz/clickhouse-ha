@@ -172,6 +172,28 @@ for slot_id, name in zip(KEEPER_IDS, keepers):
         "clusterDisplay": {"badge": "Keeper", "badgeVariant": "muted"},
     }
 
+# The names the community ClickHouse template gives its connection variables.
+# Converting a service repoints every reference other services hold from it
+# to the edge, variable name unchanged: a name the edge lacks renders empty
+# there (`${{ClickHouse.DATABASE_URL}}` became an empty string).
+_credentials = root_ref("CLICKHOUSE_USER") + ":" + root_ref("CLICKHOUSE_PASSWORD")
+_database = root_ref("CLICKHOUSE_DB")
+community_names = {
+    "HOST": var("${{RAILWAY_PRIVATE_DOMAIN}}"),
+    "PORT": var("8123"),
+    "HOST_PORT": var("${{HOST}}:${{PORT}}"),
+    "DATABASE_URL": var("http://" + _credentials + "@${{HOST}}:${{PORT}}/" + _database),
+    "DATABASE_JDBC_URL": var("jdbc:clickhouse://" + _credentials + "@${{HOST}}:${{PORT}}/" + _database),
+    # The public ones resolve once the edge holds the public domain.
+    "PUBLIC_HOST": var("${{RAILWAY_PUBLIC_DOMAIN}}"),
+    "PUBLIC_PORT": var("443"),
+    "PUBLIC_HOST_PORT": var("${{PUBLIC_HOST}}:${{PUBLIC_PORT}}"),
+    "PUBLIC_DATABASE_URL": var("https://" + _credentials + "@${{PUBLIC_HOST}}:${{PUBLIC_PORT}}/" + _database),
+    "PUBLIC_DATABASE_JDBC_URL": var(
+        "jdbc:clickhouse://" + _credentials + "@${{PUBLIC_HOST}}:${{PUBLIC_PORT}}/" + _database
+    ),
+}
+
 services[EDGE_ID] = {
     "icon": "https://cms.railway.com/media/haproxy-icon.svg",
     "name": EDGE,
@@ -201,6 +223,7 @@ services[EDGE_ID] = {
             "clickhouse://" + root_ref("CLICKHOUSE_USER") + ":" + root_ref("CLICKHOUSE_PASSWORD")
             + "@${{RAILWAY_PRIVATE_DOMAIN}}:9000/" + root_ref("CLICKHOUSE_DB")
         ),
+        **community_names,
     },
     "clusterRole": "edge",
     "parentServiceId": ROOT,

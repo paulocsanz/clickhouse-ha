@@ -352,11 +352,28 @@ pub fn plan(
     actions
 }
 
+/// Whether this node has as many tables in every database Keeper knows as
+/// Keeper lists for it. A replica that starts empty gets a database first and
+/// its tables a moment later: in between, a query for any of them fails with
+/// "unknown table", and no table is behind because none is there yet.
+pub fn has_every_table(local: &[LocalDatabase], in_keeper: &[(String, u64)]) -> bool {
+    in_keeper.iter().all(|(database, tables)| {
+        local
+            .iter()
+            .any(|d| &d.name == database && d.engine == "Replicated" && d.tables >= *tables)
+    })
+}
+
 /// Shared with the health server.
 #[derive(Default)]
 pub struct ReplicationState {
     /// The configured database is here and replicated.
     pub joined: AtomicBool,
+    /// Every table Keeper lists was here at least once since this start.
+    /// Not looked at again after that: a table created on another replica
+    /// later must not take this one out of the edge for the seconds it takes
+    /// to arrive.
+    pub has_tables: AtomicBool,
     /// No table is further behind than the configured delay.
     pub caught_up: AtomicBool,
 }
@@ -365,6 +382,9 @@ impl ReplicationState {
     pub fn ready(&self) -> std::result::Result<(), &'static str> {
         if !self.joined.load(Ordering::Relaxed) {
             return Err("joining the cluster");
+        }
+        if !self.has_tables.load(Ordering::Relaxed) {
+            return Err("receiving the tables");
         }
         if !self.caught_up.load(Ordering::Relaxed) {
             return Err("replica is behind");
@@ -378,21 +398,69 @@ impl ReplicationState {
 /// DDL not applied yet, or either one cut off from Keeper (it cannot know what
 /// it lacks). The first replica is the one a revert to standalone keeps, so
 /// this is the data such a revert would lose.
-const FIRST_REPLICA_LAG: &str = "SELECT \
-     (SELECT count() FROM system.replicas \
-      WHERE is_readonly OR is_session_expired OR inserts_in_queue > 0 OR log_pointer < log_max_index), \
-     (SELECT count() FROM system.database_replicas \
-      WHERE is_readonly OR is_session_expired OR log_ptr < max_log_ptr) \
+const TABLES_BEHIND: &str = "SELECT count() FROM system.replicas \
+     WHERE is_readonly OR is_session_expired OR inserts_in_queue > 0 OR log_pointer < log_max_index \
      FORMAT TSV";
+const DATABASES_BEHIND: &str = "SELECT count() FROM system.database_replicas \
+     WHERE is_readonly OR is_session_expired OR log_ptr < max_log_ptr FORMAT TSV";
+const HAS_DATABASE_REPLICAS: &str = "SELECT count() FROM system.tables \
+     WHERE database = 'system' AND name = 'database_replicas' FORMAT TSV";
+
+/// Whether this server has `system.database_replicas` (it came with 25.9).
+/// Asked once: the server's version does not change under a running wrapper.
+static DATABASE_REPLICAS_TABLE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+
+async fn count(client: &Client, sql: &str) -> Result<u64> {
+    let body = client.query(sql).await?;
+    body.trim()
+        .parse()
+        .with_context(|| format!("unexpected answer to a lag query: {}", body.trim()))
+}
+
+/// Whether what Keeper holds says this replica has applied every entry of the
+/// database's log. Anything else, a missing node included, is "behind".
+fn log_is_applied(answer: &str) -> bool {
+    let mut pointers = answer.split_whitespace().map(str::parse::<i64>);
+    matches!((pointers.next(), pointers.next()), (Some(Ok(max)), Some(Ok(own))) if own >= max)
+}
+
+/// The same count as [`DATABASES_BEHIND`], read from Keeper, for the servers
+/// without that table. A database Keeper cannot be asked about counts.
+async fn databases_behind_from_keeper(client: &Client) -> Result<u64> {
+    let names = client
+        .query("SELECT name FROM system.databases WHERE engine = 'Replicated' FORMAT TSV")
+        .await?;
+    let mut behind = 0;
+    for database in names.lines().filter(|name| is_plain_name(name)) {
+        let path = format!("{KEEPER_DATABASES}/{database}");
+        let answer = client
+            .query(&format!(
+                "SELECT \
+                 (SELECT toInt64OrNull(value) FROM system.zookeeper WHERE path = '{path}' AND name = 'max_log_ptr'), \
+                 (SELECT toInt64OrNull(value) FROM system.zookeeper \
+                  WHERE path = concat('{path}/replicas/', getMacro('shard'), '|', getMacro('replica')) AND name = 'log_ptr') \
+                 FORMAT TSV"
+            ))
+            .await;
+        if !answer.is_ok_and(|body| log_is_applied(&body)) {
+            behind += 1;
+        }
+    }
+    Ok(behind)
+}
 
 /// `None` when the first replica holds everything, else why it does not.
 pub async fn first_replica_lag(client: &Client) -> Result<Option<String>> {
-    let body = client.query(FIRST_REPLICA_LAG).await?;
-    let mut counts = body.split_whitespace().map(str::parse::<u64>);
-    match (counts.next(), counts.next()) {
-        (Some(Ok(tables)), Some(Ok(databases))) => Ok(lag_reason(tables, databases)),
-        _ => anyhow::bail!("unexpected answer to the lag query: {}", body.trim()),
-    }
+    let tables = count(client, TABLES_BEHIND).await?;
+    let has_table = DATABASE_REPLICAS_TABLE
+        .get_or_try_init(|| async { count(client, HAS_DATABASE_REPLICAS).await.map(|n| n > 0) })
+        .await?;
+    let databases = if *has_table {
+        count(client, DATABASES_BEHIND).await?
+    } else {
+        databases_behind_from_keeper(client).await?
+    };
+    Ok(lag_reason(tables, databases))
 }
 
 fn lag_reason(tables: u64, databases: u64) -> Option<String> {
@@ -460,9 +528,16 @@ impl Reconciler {
         Ok(body.lines().map(str::to_string).collect())
     }
 
-    /// The replicated databases Keeper knows. Walks down from the root:
-    /// listing a path that does not exist yet is an error, and "nothing
-    /// registered yet" must not look like "Keeper did not answer".
+    /// The replicated databases Keeper knows: the ones with a replica
+    /// registered. Walks down from the root: listing a path that does not
+    /// exist yet is an error, and "nothing registered yet" must not look like
+    /// "Keeper did not answer".
+    ///
+    /// A database path without replicas does not count. Before 26, a server
+    /// that starts with a `Replicated` database Keeper has never seen creates
+    /// that path itself, empty, and leaves its own replica out: taking it for
+    /// registered would skip the restore here and let a joining replica
+    /// attach to a database with no tables.
     async fn databases_in_keeper(&self) -> Result<BTreeSet<String>> {
         let mut path = String::new();
         for segment in KEEPER_DATABASES.trim_start_matches('/').split('/') {
@@ -472,7 +547,35 @@ impl Reconciler {
             }
             path = format!("{path}/{segment}");
         }
-        self.keeper_children(&path).await
+        let mut registered = BTreeSet::new();
+        for database in self.keeper_children(&path).await? {
+            if !is_plain_name(&database) {
+                registered.insert(database);
+                continue;
+            }
+            let replicas = self
+                .query(&format!(
+                    "SELECT numChildren FROM system.zookeeper \
+                     WHERE path = '{path}/{database}' AND name = 'replicas' FORMAT TSV"
+                ))
+                .await?;
+            if replicas.trim().parse::<u64>().unwrap_or(0) > 0 {
+                registered.insert(database);
+            }
+        }
+        Ok(registered)
+    }
+
+    /// How many tables Keeper lists for each replicated database it knows.
+    async fn tables_in_keeper(&self, databases: &BTreeSet<String>) -> Result<Vec<(String, u64)>> {
+        let mut listed = Vec::new();
+        for database in databases.iter().filter(|d| is_plain_name(d)) {
+            let tables = self
+                .keeper_children(&format!("{KEEPER_DATABASES}/{database}/metadata"))
+                .await?;
+            listed.push((database.clone(), tables.len() as u64));
+        }
+        Ok(listed)
     }
 
     async fn apply(&self, action: &Action) -> Result<()> {
@@ -517,6 +620,13 @@ impl Reconciler {
             None => true,
         };
         self.state.joined.store(joined, Ordering::Relaxed);
+        if joined && !self.state.has_tables.load(Ordering::Relaxed) {
+            let listed = self.tables_in_keeper(&in_keeper).await?;
+            let local = self.local_databases().await?;
+            self.state
+                .has_tables
+                .store(has_every_table(&local, &listed), Ordering::Relaxed);
+        }
 
         let delay: u64 = self
             .query("SELECT max(absolute_delay) FROM system.replicas")
@@ -556,6 +666,17 @@ impl Reconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_is_behind_unless_keeper_says_its_log_is_applied() {
+        assert!(log_is_applied("7\t7\n"));
+        assert!(log_is_applied("7\t9\n"));
+        assert!(!log_is_applied("7\t6\n"));
+        // The replica is not registered, or the database is not in Keeper.
+        assert!(!log_is_applied("7\t\\N\n"));
+        assert!(!log_is_applied("\\N\t\\N\n"));
+        assert!(!log_is_applied(""));
+    }
 
     #[test]
     fn the_first_replica_lags_while_any_table_or_database_does() {
@@ -710,6 +831,32 @@ mod tests {
         }
         // A second start finds nothing left to do.
         assert!(convert_offline(data).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_node_has_its_tables_once_every_database_in_keeper_has_them_here() {
+        let listed = vec![("railway".to_string(), 3), ("default".to_string(), 1)];
+        // The databases are here, their tables are not yet.
+        assert!(!has_every_table(&[db("railway", "Replicated", 0), db("default", "Replicated", 1)], &listed));
+        // One database Keeper knows is not here at all.
+        assert!(!has_every_table(&[db("railway", "Replicated", 3)], &listed));
+        // Not replicated here: its tables are not the cluster's.
+        assert!(!has_every_table(&[db("railway", "Atomic", 3), db("default", "Replicated", 1)], &listed));
+        assert!(has_every_table(&[db("railway", "Replicated", 3), db("default", "Replicated", 1)], &listed));
+        // Nothing registered yet: nothing to wait for.
+        assert!(has_every_table(&[], &[]));
+    }
+
+    #[test]
+    fn a_replica_is_not_ready_before_it_has_its_tables() {
+        let state = ReplicationState::default();
+        assert_eq!(state.ready(), Err("joining the cluster"));
+        state.joined.store(true, Ordering::Relaxed);
+        assert_eq!(state.ready(), Err("receiving the tables"));
+        state.has_tables.store(true, Ordering::Relaxed);
+        assert_eq!(state.ready(), Err("replica is behind"));
+        state.caught_up.store(true, Ordering::Relaxed);
+        assert_eq!(state.ready(), Ok(()));
     }
 
     #[test]

@@ -13,7 +13,15 @@
 //!   ones, with the certificate tls.rs keeps on the volume.
 //! - **One listen address when one is enough.** Upstream listens on `::` and
 //!   on `0.0.0.0`. Where `::` already takes IPv4 the second bind fails, and the
-//!   server logs a warning per port on every start.
+//!   server logs a warning per port on every start. Where no interface but
+//!   loopback has an IPv6 address, only `0.0.0.0` is used: releases before 26
+//!   refuse to start on a `::` they cannot resolve.
+//!
+//! - **The operator's own XML**, from `CLICKHOUSE_EXTRA_CONFIG_XML` and
+//!   `CLICKHOUSE_EXTRA_USERS_XML`: the variables the community ClickHouse
+//!   template applies with a start command, which this image replaces. Each is
+//!   written as `extra.xml`, a name that merges before the wrapper's own
+//!   drop-in, so what the wrapper sets (listeners, TLS, replication) wins.
 //!
 //! - **Replication**, when it is on: the Keeper nodes, this replica's macros,
 //!   the host the other replicas fetch from, and the shared interserver
@@ -34,6 +42,9 @@ use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::Path;
 
 pub const DROP_IN_NAME: &str = "railway.xml";
+/// The operator's XML. ClickHouse merges drop-ins in name order, last wins:
+/// this one sorts before `railway.xml`.
+pub const EXTRA_DROP_IN_NAME: &str = "extra.xml";
 pub const CLIENT_CONFIG_D: &str = "/etc/clickhouse-client/config.d";
 pub const USERS_D: &str = "/etc/clickhouse-server/users.d";
 /// Every replicated database lives under this path in Keeper.
@@ -46,9 +57,25 @@ const PROFILE: &str = "railway_replicated";
 pub const HTTPS_PORT: u16 = 8443;
 pub const NATIVE_TLS_PORT: u16 = 9440;
 
+/// Whether an interface other than loopback has an IPv6 address, from
+/// `/proc/net/if_inet6` (one address per line, the interface name last).
+fn has_ipv6_beyond_loopback(if_inet6: &str) -> bool {
+    if_inet6
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .any(|interface| interface != "lo")
+}
+
 /// The single address that covers every interface, or `None` when both of
 /// upstream's are needed (IPv6 sockets that do not take IPv4).
 pub fn single_listen_host() -> Option<&'static str> {
+    // A `::` socket binds on such a host, but ClickHouse before 26 resolves
+    // the address first and fails ("Address family for hostname not
+    // supported"), which stops Keeper and the server at boot.
+    let if_inet6 = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+    if !has_ipv6_beyond_loopback(&if_inet6) {
+        return Some("0.0.0.0");
+    }
     let Ok(v6) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
         return Some("0.0.0.0");
     };
@@ -196,7 +223,24 @@ pub fn write(config: &Config, tls: Option<&TlsFiles>) -> Result<()> {
     if let Some(tls) = tls {
         write_client(tls)?;
     }
+    write_extra(&config.config_d, std::env::var("CLICKHOUSE_EXTRA_CONFIG_XML").ok().as_deref())?;
+    write_extra(Path::new(USERS_D), std::env::var("CLICKHOUSE_EXTRA_USERS_XML").ok().as_deref())?;
     Ok(())
+}
+
+/// Write the operator's XML as a drop-in of its own, or remove the one a
+/// previous start wrote when the variable is gone (the container's filesystem
+/// outlives a restart of the process).
+pub fn write_extra(config_d: &Path, xml: Option<&str>) -> Result<()> {
+    match xml.filter(|xml| !xml.trim().is_empty()) {
+        Some(xml) => write_drop_in(config_d, EXTRA_DROP_IN_NAME, &format!("{}\n", xml.trim_end())),
+        None => match std::fs::remove_file(config_d.join(EXTRA_DROP_IN_NAME)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("failed to remove {}", config_d.join(EXTRA_DROP_IN_NAME).display()))
+            }
+            _ => Ok(()),
+        },
+    }
 }
 
 /// Point `clickhouse-client` in this container at the CA that signed the
@@ -309,6 +353,35 @@ mod tests {
         let xml = render_replication_profile("default");
         assert!(xml.contains("<railway_replicated>\n            <profile>default</profile>"));
         assert!(xml.contains("<default>\n            <profile>railway_replicated</profile>"));
+    }
+
+    #[test]
+    fn only_an_interface_other_than_loopback_counts_as_ipv6() {
+        let loopback = "00000000000000000000000000000001 01 80 10 80       lo\n";
+        let eth = "fd12345678900000000000000000000a 02 40 00 80     eth0\n";
+        assert!(!has_ipv6_beyond_loopback(""));
+        assert!(!has_ipv6_beyond_loopback(loopback));
+        assert!(has_ipv6_beyond_loopback(&format!("{loopback}{eth}")));
+    }
+
+    #[test]
+    fn the_operators_xml_is_written_before_the_wrappers_and_removed_with_its_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_d = dir.path().join("config.d");
+        let extra = config_d.join(EXTRA_DROP_IN_NAME);
+        assert!(EXTRA_DROP_IN_NAME < DROP_IN_NAME);
+
+        write_extra(&config_d, None).unwrap();
+        assert!(!extra.exists());
+
+        write_extra(&config_d, Some("<clickhouse><trace_log remove=\"remove\"/></clickhouse>")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&extra).unwrap(),
+            "<clickhouse><trace_log remove=\"remove\"/></clickhouse>\n"
+        );
+
+        write_extra(&config_d, Some("  \n")).unwrap();
+        assert!(!extra.exists());
     }
 
     #[test]

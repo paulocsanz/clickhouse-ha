@@ -389,6 +389,36 @@
         },
         "CLICKHOUSE_NATIVE_URL": {
           "defaultValue": "clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{ClickHouse-1.CLICKHOUSE_DB}}"
+        },
+        "HOST": {
+          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}"
+        },
+        "PORT": {
+          "defaultValue": "8123"
+        },
+        "HOST_PORT": {
+          "defaultValue": "${{HOST}}:${{PORT}}"
+        },
+        "DATABASE_URL": {
+          "defaultValue": "http://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{HOST}}:${{PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}"
+        },
+        "DATABASE_JDBC_URL": {
+          "defaultValue": "jdbc:clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{HOST}}:${{PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}"
+        },
+        "PUBLIC_HOST": {
+          "defaultValue": "${{RAILWAY_PUBLIC_DOMAIN}}"
+        },
+        "PUBLIC_PORT": {
+          "defaultValue": "443"
+        },
+        "PUBLIC_HOST_PORT": {
+          "defaultValue": "${{PUBLIC_HOST}}:${{PUBLIC_PORT}}"
+        },
+        "PUBLIC_DATABASE_URL": {
+          "defaultValue": "https://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{PUBLIC_HOST}}:${{PUBLIC_PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}"
+        },
+        "PUBLIC_DATABASE_JDBC_URL": {
+          "defaultValue": "jdbc:clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{PUBLIC_HOST}}:${{PUBLIC_PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}"
         }
       },
       "clusterRole": "edge",

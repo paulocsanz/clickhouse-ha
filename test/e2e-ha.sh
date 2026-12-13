@@ -157,7 +157,15 @@ query "$S1" "CREATE TABLE app.events (id UInt64, v String) ENGINE = MergeTree OR
 query "$S1" "INSERT INTO app.events SELECT number, 'before' FROM numbers(100000)"
 query "$S1" "CREATE TABLE app.latest (id UInt64, v String) ENGINE = ReplacingMergeTree ORDER BY id"
 query "$S1" "INSERT INTO app.latest SELECT number, 'a' FROM numbers(10)"
+# A mutation and a merge leave the parts they replaced on disk for a few
+# minutes: the conversion meets them.
+query "$S1" "INSERT INTO app.latest SELECT number + 10, 'b' FROM numbers(10)"
+query "$S1" "ALTER TABLE app.latest DELETE WHERE id >= 10 SETTINGS mutations_sync = 2"
+query "$S1" "OPTIMIZE TABLE app.latest FINAL"
+is "the table has outdated parts" "$(query "$S1" "SELECT countIf(NOT active) > 0 FROM system.parts WHERE database = 'app' AND table = 'latest'")" "1"
 query "$S1" "CREATE VIEW app.total AS SELECT count() AS c FROM app.events"
+# A materialized view without TO keeps its rows in an inner table of its own.
+query "$S1" "CREATE MATERIALIZED VIEW app.by_v ENGINE = SummingMergeTree ORDER BY v AS SELECT v, count() AS c FROM app.events GROUP BY v"
 query "$S1" "CREATE TABLE app.local_only (x UInt8) ENGINE = Log"
 query "$S1" "INSERT INTO app.local_only VALUES (1)"
 query "$S1" "CREATE TABLE default.d (x UInt8) ENGINE = MergeTree ORDER BY x"
@@ -175,6 +183,11 @@ is "the database is replicated" "$(query "$S1" "SELECT engine FROM system.databa
 is "MergeTree became ReplicatedMergeTree" "$(engine_of "$S1" app events)" "ReplicatedMergeTree"
 is "ReplacingMergeTree became its replicated form" "$(engine_of "$S1" app latest)" "ReplicatedReplacingMergeTree"
 is "the rows are still there" "$(query "$S1" "SELECT count() FROM app.events")" "100000"
+is "the table with outdated parts kept its rows, and only those" "$(query "$S1" "SELECT count(), max(id) FROM app.latest FINAL FORMAT CSV")" "10,9"
+conversion_log=$(docker logs "$S1" 2>&1)
+grep -q 'may miss their rows' <<<"$conversion_log" &&
+	fail "outdated parts left in detached/ raise no alarm" ||
+	pass "outdated parts left in detached/ raise no alarm"
 is "the default database is replicated too" "$(query "$S1" "SELECT engine FROM system.databases WHERE name = 'default'")" "Replicated"
 is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
 is "the replica is named after the service id" "$(query "$S1" "SELECT DISTINCT replica_name FROM system.replicas")" "id-$S1"
@@ -187,6 +200,10 @@ docker exec "$S1" stat -c '%a %U' /etc/clickhouse-server/config.d/railway.xml | 
 echo "== a second replica joins"
 member "$S2"
 check "/health answers 200" wait_healthy "$S2"
+# Asked once, right away: healthy is what puts the replica behind the edge.
+is "healthy, it already has every table of the first" \
+	"$(query "$S2" "SELECT count() FROM system.tables WHERE database IN ('app', 'default')")" \
+	"$(query "$S1" "SELECT count() FROM system.tables WHERE database IN ('app', 'default')")"
 check "it has every row of the MergeTree table" eventually 60 count_is "$S2" app.events 100000
 check "and of the ReplacingMergeTree table" eventually 30 count_is "$S2" app.latest 10
 check "and of the table in the default database" eventually 30 count_is "$S2" default.d 2
@@ -224,13 +241,13 @@ keeper_client() { # keeper_client <query> [client args...]: from the second repl
 	shift
 	docker exec "$S2" clickhouse-keeper-client -h "$K1" -p 9181 "$@" -q "$q" 2>&1
 }
-grep -q 'Not authenticated' <<<"$(keeper_client 'ls /clickhouse')" &&
+grep -q 'Not authenticated' <<<"$(keeper_client "ls '/clickhouse'")" &&
 	pass "a session with no identity cannot list them" || fail "a session with no identity cannot list them"
-grep -q 'Not authenticated' <<<"$(keeper_client 'create /clickhouse/intruder x')" &&
+grep -q 'Not authenticated' <<<"$(keeper_client "create '/clickhouse/intruder' 'x'")" &&
 	pass "nor write next to them" || fail "nor write next to them"
-grep -q 'Not authenticated' <<<"$(keeper_client 'ls /clickhouse' --identity clickhouse:wrong)" &&
+grep -q 'Not authenticated' <<<"$(keeper_client "ls '/clickhouse'" --identity clickhouse:wrong)" &&
 	pass "nor does a wrong secret" || fail "nor does a wrong secret"
-grep -q 'databases' <<<"$(keeper_client 'ls /clickhouse' --identity clickhouse:e2e-keeper)" &&
+grep -q 'databases' <<<"$(keeper_client "ls '/clickhouse'" --identity clickhouse:e2e-keeper)" &&
 	pass "the replicas' identity reads them" || fail "the replicas' identity reads them"
 is "a snapshot cannot be asked for without a session" \
 	"$(docker exec "$K1" bash -c 'exec 3<>/dev/tcp/127.0.0.1/9181; printf csnp >&3; cat <&3')" ""
@@ -273,11 +290,14 @@ check "which still verifies against the first replica's CA" served_verifies "$S1
 echo "== edge"
 run "$EDGE" -e CLICKHOUSE_MODE=edge -e "CLICKHOUSE_NODES=$S1,$S2"
 check "the stats page answers" eventually 30 docker exec "$EDGE" wget -qO- http://127.0.0.1:8404/stats
-through_edge() { # through_edge <sql>: over HTTP, from the first replica's container
-	docker exec "$S2" wget -T 15 -qO- --header "X-ClickHouse-User: default" --header "X-ClickHouse-Key: $PASSWORD" \
+through_edge() { # through_edge <sql>: over HTTP, from the second replica's container, tried once
+	docker exec "$S2" wget -T 15 --tries=1 -qO- --header "X-ClickHouse-User: default" --header "X-ClickHouse-Key: $PASSWORD" \
 		--post-data "$1" "http://$EDGE:8123/"
 }
-check "a query through the edge answers" eventually 30 bash -c "[ \"\$(docker exec $S2 wget -qO- --header 'X-ClickHouse-Key: $PASSWORD' --post-data 'SELECT count() FROM app.events' http://$EDGE:8123/)\" = 100007 ]"
+edge_answers() { # edge_answers <sql> <expected>
+	[ "$(through_edge "$1" 2>/dev/null)" = "$2" ]
+}
+check "a query through the edge answers" eventually 30 edge_answers "SELECT count() FROM app.events" 100007
 is "the edge sends clients to the first replica" "$(through_edge "SELECT getMacro('replica')")" "id-$S1"
 check "the native port works through the edge" \
 	docker exec "$S2" clickhouse-client --host "$EDGE" --port 9000 --user default --password "$PASSWORD" --query "SELECT 1"
@@ -286,8 +306,11 @@ check "TLS through the edge matches the certificate" \
 
 echo "== the first replica dies"
 docker kill "$S1" >/dev/null
-check "the edge moves to the other replica" eventually 30 \
-	bash -c "[ \"\$(docker exec $S2 wget -qO- --header 'X-ClickHouse-Key: $PASSWORD' --post-data \"SELECT getMacro('replica')\" http://$EDGE:8123/)\" = id-$S2 ]"
+edge_dropped() { # edge_dropped <server>: the edge's HTTP listener no longer sends to it
+	[ "$(docker exec "$EDGE" wget -qO- 'http://127.0.0.1:8404/stats;csv' | awk -F, '$1 == "clickhouse_http" && $2 == "'"$1"'" { print $18 }' | grep -c '^UP')" = 0 ]
+}
+check "the edge takes the dead replica out" eventually 30 edge_dropped node1
+check "the edge moves to the other replica" eventually 30 edge_answers "SELECT getMacro('replica')" "id-$S2"
 through_edge "INSERT INTO app.events SELECT number + 2000000, 'while-s1-down' FROM numbers(5)" >/dev/null
 is "writes go on" "$(query "$S2" "SELECT count() FROM app.events")" "100012"
 check "TLS through the edge verifies against the same CA on the other replica" \

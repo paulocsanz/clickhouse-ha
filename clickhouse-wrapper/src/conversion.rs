@@ -36,12 +36,17 @@ pub const CONVERT_FLAG: &str = "convert_to_replicated";
 const PENDING_FILE: &str = "railway-conversions-pending";
 /// What the server calls a part while it attaches it.
 const ATTACHING_PREFIX: &str = "attaching_";
+/// What the server calls a part it left out of an attach because another
+/// part holds its rows.
+const IGNORED_PREFIX: &str = "ignored_";
 
 /// A table whose conversion was asked for and is not known to be complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     pub uuid: String,
-    /// What `detached/` held before the conversion: the user's, left alone.
+    /// Names in `detached/` the conversion does not owe the table: what was
+    /// there before (the user's, left alone), and the table's outdated parts
+    /// (see [`outdated_parts`]), under the two names the server gives them.
     pub kept: BTreeSet<String>,
 }
 
@@ -125,6 +130,84 @@ fn detached_names(table_dir: &Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// `<partition>_<min block>_<max block>_<level>[_<mutation>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartInfo<'a> {
+    partition: &'a str,
+    min_block: i64,
+    max_block: i64,
+    level: u32,
+    mutation: i64,
+}
+
+fn part_info(name: &str) -> Option<PartInfo<'_>> {
+    let fields: Vec<&str> = name.split('_').collect();
+    let (partition, numbers) = match fields.as_slice() {
+        [partition, numbers @ ..] if (3..=4).contains(&numbers.len()) => (*partition, numbers),
+        _ => return None,
+    };
+    if partition.is_empty() {
+        return None;
+    }
+    Some(PartInfo {
+        partition,
+        min_block: numbers[0].parse().ok()?,
+        max_block: numbers[1].parse().ok()?,
+        level: numbers[2].parse().ok()?,
+        mutation: numbers.get(3).map_or(Some(0), |m| m.parse().ok())?,
+    })
+}
+
+/// The parts another part of the same listing holds the rows of: what a
+/// merge or a mutation replaced, kept on disk for a few minutes. The server's
+/// own rule for one part covering another.
+fn outdated_parts(names: &BTreeSet<String>) -> BTreeSet<String> {
+    let parts: Vec<(&String, PartInfo)> = names
+        .iter()
+        .filter_map(|name| Some((name, part_info(name)?)))
+        .collect();
+    parts
+        .iter()
+        .filter(|(_, part)| {
+            parts.iter().any(|(_, other)| {
+                other != part
+                    && other.partition == part.partition
+                    && other.min_block <= part.min_block
+                    && other.max_block >= part.max_block
+                    && other.level >= part.level
+                    && other.mutation >= part.mutation
+            })
+        })
+        .map(|(name, _)| (*name).clone())
+        .collect()
+}
+
+fn part_names(table_dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(table_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What `detached/` may hold after the conversion without the table missing
+/// rows. The conversion moves every part to `detached/` and attaches the
+/// current ones; the outdated ones stay there, under their own name before
+/// 26 and as `ignored_<name>` since. Without this the wrapper would wait for
+/// them for ever, or attach them and bring back rows a mutation deleted.
+fn not_owed(table_dir: &Path) -> BTreeSet<String> {
+    let mut kept = detached_names(table_dir);
+    for part in outdated_parts(&part_names(table_dir)) {
+        kept.insert(format!("{IGNORED_PREFIX}{part}"));
+        kept.insert(part);
+    }
+    kept
+}
+
 /// Record a table about to be flagged. Called before the flag is written: a
 /// stop in between leaves a record for a table that converts later or never,
 /// and either way it is cleared at the first check.
@@ -135,7 +218,7 @@ pub fn note(data_dir: &Path, uuid: &str) -> Result<()> {
     }
     pending.push(Pending {
         uuid: uuid.to_string(),
-        kept: detached_names(&table_dir(data_dir, uuid)),
+        kept: not_owed(&table_dir(data_dir, uuid)),
     });
     write(data_dir, &pending)
 }
@@ -419,6 +502,38 @@ impl Finisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_a_merge_or_a_mutation_replaced_are_outdated() {
+        let listing = names(&[
+            "all_1_1_0", "all_1_1_0_4", // mutated
+            "all_2_2_0", "all_3_3_0", "all_2_3_1", // merged
+            "all_5_5_0", // current
+            "202401_1_1_0", "202402_1_1_0_7", // other partitions: nothing covers them
+            "detached", "tmp_merge_all_1_9_2", "format_version.txt",
+        ]);
+        assert_eq!(outdated_parts(&listing), names(&["all_1_1_0", "all_2_2_0", "all_3_3_0"]));
+    }
+
+    #[test]
+    fn an_outdated_part_left_in_detached_is_not_owed_under_either_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for part in ["all_1_1_0", "all_1_1_0_4", "all_2_2_0", "detached/mine"] {
+            std::fs::create_dir_all(dir.path().join(part)).unwrap();
+        }
+        let kept = not_owed(dir.path());
+        assert_eq!(kept, names(&["all_1_1_0", "ignored_all_1_1_0", "mine"]));
+
+        // Before 26: its own name. Since: the server's prefix. Neither waits.
+        let before_26 = vec![("all_1_1_0".to_string(), String::new())];
+        let since_26 = vec![("ignored_all_1_1_0".to_string(), "ignored".to_string())];
+        assert_eq!(owed(&before_26, &kept), 0);
+        assert!(to_attach(&before_26, &kept).is_empty());
+        assert!(set_aside(&since_26, &kept).is_empty());
+        // A current part the server did not attach is still owed.
+        let stopped = vec![("all_2_2_0".to_string(), String::new())];
+        assert_eq!(owed(&stopped, &kept), 1);
+    }
 
     const UUID: &str = "3882fe35-3115-4cc7-abff-826077fd6958";
 

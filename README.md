@@ -11,7 +11,7 @@ standalone or as a replica; a ClickHouse Keeper node; and the HAProxy edge of a 
 | No password given | Starts, `default` user with an empty password reachable from loopback | Refuses to start |
 | Server log | Files inside the container at `trace`; nothing on stdout without a terminal | stdout, one JSON object per line with `level` and `message`, at `information`; no log files |
 | TLS | Off | HTTPS on 8443 and native protocol on 9440, next to the plain 8123 and 9000 |
-| Listen addresses | `::` and `0.0.0.0`; where `::` already takes IPv4, a warning per port on every start | One address when one covers every interface |
+| Listen addresses | `::` and `0.0.0.0`; where `::` already takes IPv4, a warning per port on every start | One address when one covers every interface; `0.0.0.0` alone where only loopback has IPv6 |
 | `clickhouse-client` in the container | Does not trust the server certificate | Trusts the CA on the volume, so a TLS connection to the service's own domain verifies |
 | Health | none | `GET :8080/health` and `GET :8080/role` |
 | Server stops on its own | Container exits with the server's code, 0 included | Container always exits with a failure |
@@ -34,6 +34,12 @@ Running another program (`docker run <image> clickhouse-client ...`, `bash`) byp
 | `CLICKHOUSE_SHUTDOWN_TIMEOUT` | `60` | Seconds the server gets after SIGTERM before it is killed |
 | `HEALTH_PORT` | `8080` | |
 | `CLICKHOUSE_TLS_EXTRA_HOSTNAMES` | none | More names for the certificate, comma-separated (the edge's) |
+| `CLICKHOUSE_EXTRA_CONFIG_XML` | none | Your own server settings, a whole `<clickhouse>...</clickhouse>` document, written to `config.d/extra.xml` |
+| `CLICKHOUSE_EXTRA_USERS_XML` | none | The same for users, profiles and quotas, written to `users.d/extra.xml` |
+
+The two `EXTRA` variables are the ones the community ClickHouse template applies with a start command; a service
+moved from it to this image keeps its settings with the start command gone. Both files merge before the wrapper's
+own, so what the wrapper sets (logger, listeners, TLS, replication) wins where the two disagree.
 
 ## TLS
 
@@ -54,7 +60,9 @@ for every replica: see "One CA for the cluster".
 ## Health
 
 - `GET /health`: 200 once the final server answers `/ping`. During first-boot initialization upstream runs a
-  temporary server on loopback; the probe stays 503 until the real one is up.
+  temporary server on loopback; the probe stays 503 until the real one is up. A replica also waits until it has
+  every table Keeper lists for its databases (a replica that starts empty gets a database before its tables) and
+  is no further behind than `CLICKHOUSE_MAX_REPLICA_DELAY` seconds.
 - `GET /role`: on a server with no replication, 200 `{"role":"primary"}` when healthy. In a cluster every replica
   takes writes, so "primary" names something else: the node a revert to standalone keeps. The first replica
   answers 200 only while it holds everything the others hold (no part to fetch, no log entry or DDL not applied,
@@ -149,6 +157,24 @@ test/e2e-ha.sh
 `CLICKHOUSE_VERSION` (build argument, default `26.8`) picks the upstream tag. The e2e builds the image and runs
 every scenario against real containers; it removes what it creates. `e2e-ha.sh` does the same for a cluster: Keeper,
 a standalone server with data turned into a replica, more replicas, the edge, and a node of each kind dying.
+
+### Upstream versions
+
+One image per upstream `major.minor`, tagged with it: a conversion to a cluster pins every node to the version the
+standalone server ran. Run both suites with `IMAGE` built on a version before publishing its tag.
+
+| Upstream | Standalone suite | Cluster suite |
+|---|---|---|
+| 26.8, 26.3, 25.8 | passes | passes |
+| 25.12 | passes | passed up to the last scenario when the run was cut; not repeated yet |
+| 24.x | two TLS checks fail | cannot work: no `SYSTEM RESTORE DATABASE REPLICA` (a syntax error there), and Keeper wants `/var/lib/clickhouse-keeper` |
+| 23.x | not run | cannot work: no `convert_to_replicated` either (it came with 24.2) |
+
+What differs before 26, and the wrapper handles: a server that starts with a `Replicated` database Keeper has
+never seen creates the database's path there itself, empty (so "in Keeper" means "has a replica registered");
+`system.database_replicas` came with 25.9 (`/role` reads the same two pointers from Keeper without it); a conversion
+leaves the parts a merge or a mutation had replaced in `detached/` under their own names, where 26 renames them
+`ignored_` (neither is waited for, attached, or reported).
 
 ## Not done yet
 

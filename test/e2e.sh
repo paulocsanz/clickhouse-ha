@@ -170,6 +170,22 @@ D="$PREFIX-d"
 check "/health answers 200" wait_healthy "$D"
 check "no TLS listener is opened" bash -c "! docker exec $D wget -qO- --no-check-certificate https://localhost:8443/ping"
 
+echo "== the operator's own XML"
+docker volume create --label "$LABEL" "$PREFIX-extra" >/dev/null
+start "$PREFIX-e" "$PREFIX-extra" -e "CLICKHOUSE_PASSWORD=$PASSWORD" \
+	-e 'CLICKHOUSE_EXTRA_CONFIG_XML=<clickhouse><max_table_size_to_drop>12345</max_table_size_to_drop><logger><console>0</console></logger></clickhouse>' \
+	-e 'CLICKHOUSE_EXTRA_USERS_XML=<clickhouse><profiles><default><max_threads>3</max_threads></default></profiles></clickhouse>'
+E="$PREFIX-e"
+check "/health answers 200" wait_healthy "$E"
+[ "$(query "$E" "$PASSWORD" "SELECT value FROM system.server_settings WHERE name = 'max_table_size_to_drop'")" = "12345" ] &&
+	pass "CLICKHOUSE_EXTRA_CONFIG_XML reaches the server" || fail "CLICKHOUSE_EXTRA_CONFIG_XML reaches the server"
+[ "$(query "$E" "$PASSWORD" "SELECT value FROM system.settings WHERE name = 'max_threads'")" = "3" ] &&
+	pass "CLICKHOUSE_EXTRA_USERS_XML reaches the users" || fail "CLICKHOUSE_EXTRA_USERS_XML reaches the users"
+extra_logs=$(docker logs "$E" 2>&1)
+grep -q '"logger":"Application","message":"Starting ClickHouse' <<<"$extra_logs" &&
+	pass "what the wrapper sets wins over it (logs stay on the console)" ||
+	fail "what the wrapper sets wins over it (logs stay on the console)"
+
 echo
 if [ "$FAILURES" -eq 0 ]; then
 	echo "all scenarios passed"
