@@ -138,6 +138,13 @@ services = {
             "supportedImageMajorVersions": [25, 26],
             "minimumImageMinorVersion": "25.8",
             "pinToMinorVersion": True,
+            # A 23.x, 24.x or 25.1 to 25.7 server converts too: every node
+            # starts on the 25.8 image, which opens the older data directory
+            # (checked from 23.3 up). There is no way back to the old version.
+            "upgradableImageMajorVersions": [23, 24, 25],
+            # HAProxy serves the HTTP interface here, so a Railway domain on
+            # the database moves to it at conversion.
+            "edgeHttpPort": 8123,
         },
     ),
     REPLICA_ID: data_node(
