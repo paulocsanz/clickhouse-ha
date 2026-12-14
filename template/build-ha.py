@@ -99,6 +99,19 @@ services = {
         ROOT_ID, ROOT, root_variables, "primary",
         clusterRole="root",
         haActiveVariable="CLICKHOUSE_REPLICATION_ENABLED",
+        # The same declaration as the standalone template's. A server that
+        # came from the upstream image carries none, and its node images are
+        # this repository's, which no image name in the dashboard selects:
+        # without it the cluster's Database tab does not know its engine.
+        databaseSpec={
+            "protocol": "clickhouse",
+            "credentials": {
+                "user": "CLICKHOUSE_USER",
+                "password": "CLICKHOUSE_PASSWORD",
+                "database": "CLICKHOUSE_DB",
+                "passwordReset": "redeploy",
+            },
+        },
         clusterWiring={
             "coordinatorPort": 9181,
             "coordinatorHostsVariable": "CLICKHOUSE_KEEPER_HOSTS",

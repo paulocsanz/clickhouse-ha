@@ -83,6 +83,15 @@
       },
       "clusterRole": "root",
       "haActiveVariable": "CLICKHOUSE_REPLICATION_ENABLED",
+      "databaseSpec": {
+        "protocol": "clickhouse",
+        "credentials": {
+          "user": "CLICKHOUSE_USER",
+          "password": "CLICKHOUSE_PASSWORD",
+          "database": "CLICKHOUSE_DB",
+          "passwordReset": "redeploy"
+        }
+      },
       "clusterWiring": {
         "coordinatorPort": 9181,
         "coordinatorHostsVariable": "CLICKHOUSE_KEEPER_HOSTS",
