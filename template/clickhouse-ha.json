@@ -144,8 +144,6 @@
         "minimumImageMinorVersion": "25.8",
         "pinToMinorVersion": true,
         "upgradableImageMajorVersions": [
-          23,
-          24,
           25
         ],
         "edgeHttpPort": 8123

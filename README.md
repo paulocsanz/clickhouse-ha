@@ -172,9 +172,11 @@ standalone server ran. Run both suites with `IMAGE` built on a version before pu
 | 23.x | not run | cannot work: no `convert_to_replicated` either (it came with 24.2) |
 
 The template's conversion gate says the same (`template/build-ha.py`): majors 25 and 26, from 25.8 on. A service
-on 23.x, 24.x or 25.1 to 25.7 converts too, and is upgraded by the conversion: every node starts on the 25.8 image,
-which opens the older data directory (checked on stock volumes from 23.3, 23.8, 24.3, 24.8, 24.12, 25.3, 25.4 and
-25.7). There is no way back to the older version. Anything else is refused before a service is created.
+on 25.1 to 25.7 converts too, and is upgraded by the conversion: every node starts on the 25.8 image, which opens
+the older data directory (checked on stock volumes from 25.3, 25.4 and 25.7). There is no way back to the older
+minor. The conversion never crosses a major: a service on 23.x or 24.x is refused before a service is created, and
+its owner moves it to 25.8 or later first. (The 25.8 image does open 23.3 to 24.12 volumes; it is a choice not to
+upgrade a major on the customer's behalf.)
 
 A Railway domain on the database moves to HAProxy at conversion (`edgeHttpPort`), which serves the HTTP interface
 on the same port.
