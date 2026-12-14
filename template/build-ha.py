@@ -256,6 +256,69 @@ services[EDGE_ID] = {
     "clusterDisplay": {"badge": "HAProxy", "badgeVariant": "secondary"},
 }
 
+# What the template page and the deploy dialog say about each variable. The
+# shared ones read as the standalone template's do. A variable with no entry
+# stops the build: the listing shows a name with nothing under it otherwise.
+_node = {
+    "CLICKHOUSE_USER": "User created at boot.",
+    "CLICKHOUSE_PASSWORD": "Password of the user. Applied on every boot, so changing it takes a redeploy.",
+    "CLICKHOUSE_DB": "Database created on first boot.",
+    "CLICKHOUSE_HOST": "Private domain of this replica.",
+    "CLICKHOUSE_PORT": "HTTP interface port.",
+    "CLICKHOUSE_NATIVE_PORT": "Native protocol port.",
+    "CLICKHOUSE_URL": "Private URL of this replica's HTTP interface. Applications use the one on ClickHouse HA.",
+    "CLICKHOUSE_NATIVE_URL": "Private URL of this replica's native protocol. Applications use the one on ClickHouse HA.",
+    "SSL_CERT_DAYS": "Validity of the server certificate, in days.",
+    "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": "Time the server gets to stop cleanly on a redeploy.",
+    "CLICKHOUSE_REPLICATION_ENABLED": "Runs the server as a replica of the cluster.",
+    "CLICKHOUSE_KEEPER_HOSTS": "ClickHouse Keeper nodes the replicas coordinate through.",
+    "CLICKHOUSE_INTERSERVER_PASSWORD": "Secret the replicas authenticate to each other with.",
+    "CLICKHOUSE_KEEPER_PASSWORD": "Secret the replicas authenticate to Keeper with.",
+    "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": "More names for the server certificate: the private domain of ClickHouse HA.",
+    "CLICKHOUSE_REPLICA_JOIN_ONLY": "Joins the databases the first replica registered in Keeper and never registers one itself.",
+    "CLICKHOUSE_CA_HOST": "Replica that signs this one's certificate, so the cluster has one certificate authority.",
+}
+_keeper = {
+    "CLICKHOUSE_MODE": "Runs this service as a ClickHouse Keeper node.",
+    "KEEPER_RAFT_HOSTS": "Keeper nodes, in the same order on every node: a node's Raft id is its position in the list.",
+    "CLICKHOUSE_INTERSERVER_PASSWORD": "Secret the replicas authenticate to each other with. Generated here; the replicas reference it.",
+    "CLICKHOUSE_KEEPER_PASSWORD": "Secret the replicas authenticate to Keeper with. Generated here; the replicas reference it.",
+}
+_edge = {
+    "CLICKHOUSE_MODE": "Runs this service as the HAProxy entry point of the cluster.",
+    "CLICKHOUSE_NODES": "Replicas HAProxy routes to.",
+    "HEALTH_CHECK_PORT": "Port of this service's health endpoint.",
+    "HAPROXY_MAX_CONN": "Most connections HAProxy holds at once.",
+    "HAPROXY_TIMEOUT_CONNECT": "Time HAProxy waits to open a connection to a replica.",
+    "HAPROXY_TIMEOUT_CLIENT": "Time a client connection may stay idle. A long query holds it idle until it answers.",
+    "HAPROXY_TIMEOUT_SERVER": "Time a replica may stay silent. A long query holds it silent until it answers.",
+    "HAPROXY_TIMEOUT_CHECK": "Time a replica gets to answer a health check.",
+    "HAPROXY_CHECK_INTERVAL": "Time between two health checks of a replica.",
+    "CLICKHOUSE_USER": _node["CLICKHOUSE_USER"],
+    "CLICKHOUSE_PASSWORD": "Password of the user. It is the first replica's.",
+    "CLICKHOUSE_DB": _node["CLICKHOUSE_DB"],
+    "CLICKHOUSE_HOST": "Private domain of the cluster, served by HAProxy.",
+    "CLICKHOUSE_PORT": _node["CLICKHOUSE_PORT"],
+    "CLICKHOUSE_NATIVE_PORT": _node["CLICKHOUSE_NATIVE_PORT"],
+    "CLICKHOUSE_URL": "Private URL of the HTTP interface, through HAProxy.",
+    "CLICKHOUSE_NATIVE_URL": "Private URL of the native protocol, through HAProxy.",
+    "HOST": "Private domain of the cluster, served by HAProxy.",
+    "PORT": "HTTP interface port.",
+    "HOST_PORT": "Private host and port of the HTTP interface.",
+    "DATABASE_URL": "Private URL of the HTTP interface, through HAProxy.",
+    "DATABASE_JDBC_URL": "Private JDBC URL, through HAProxy.",
+    "PUBLIC_HOST": "Public domain of this service, once it has one.",
+    "PUBLIC_PORT": "Port of the public domain.",
+    "PUBLIC_HOST_PORT": "Public host and port, once this service has a public domain.",
+    "PUBLIC_DATABASE_URL": "Public URL of the HTTP interface, once this service has a public domain.",
+    "PUBLIC_DATABASE_JDBC_URL": "Public JDBC URL, once this service has a public domain.",
+}
+for service in services.values():
+    role = service["clusterRole"]
+    descriptions = _edge if role == "edge" else _keeper if role == "internal" else _node
+    for name, variable in service["variables"].items():
+        variable["description"] = descriptions[name]
+
 out = pathlib.Path(__file__).with_name("clickhouse-ha.json")
 out.write_text(json.dumps({"services": services}, indent=2) + "\n")
 print(f"wrote {out} with {len(services)} services")

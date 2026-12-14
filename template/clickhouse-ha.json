@@ -13,58 +13,73 @@
       "variables": {
         "CLICKHOUSE_USER": {
           "defaultValue": "default",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "User created at boot."
         },
         "CLICKHOUSE_PASSWORD": {
           "defaultValue": "${{ secret(32, \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\") }}",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "Password of the user. Applied on every boot, so changing it takes a redeploy."
         },
         "CLICKHOUSE_DB": {
           "defaultValue": "railway",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "Database created on first boot."
         },
         "CLICKHOUSE_HOST": {
           "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "Private domain of this replica."
         },
         "CLICKHOUSE_PORT": {
           "defaultValue": "8123",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "HTTP interface port."
         },
         "CLICKHOUSE_NATIVE_PORT": {
           "defaultValue": "9000",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "Native protocol port."
         },
         "CLICKHOUSE_URL": {
           "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "Private URL of this replica's HTTP interface. Applications use the one on ClickHouse HA."
         },
         "CLICKHOUSE_NATIVE_URL": {
           "defaultValue": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "Private URL of this replica's native protocol. Applications use the one on ClickHouse HA."
         },
         "SSL_CERT_DAYS": {
           "defaultValue": "820",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "Validity of the server certificate, in days."
         },
         "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": {
           "defaultValue": "60",
-          "preserveExisting": true
+          "preserveExisting": true,
+          "description": "Time the server gets to stop cleanly on a redeploy."
         },
         "CLICKHOUSE_REPLICATION_ENABLED": {
-          "defaultValue": "true"
+          "defaultValue": "true",
+          "description": "Runs the server as a replica of the cluster."
         },
         "CLICKHOUSE_KEEPER_HOSTS": {
-          "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}}:9181,${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}}:9181,${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}:9181"
+          "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}}:9181,${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}}:9181,${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}:9181",
+          "description": "ClickHouse Keeper nodes the replicas coordinate through."
         },
         "CLICKHOUSE_INTERSERVER_PASSWORD": {
-          "defaultValue": "${{Keeper-1.CLICKHOUSE_INTERSERVER_PASSWORD}}"
+          "defaultValue": "${{Keeper-1.CLICKHOUSE_INTERSERVER_PASSWORD}}",
+          "description": "Secret the replicas authenticate to each other with."
         },
         "CLICKHOUSE_KEEPER_PASSWORD": {
-          "defaultValue": "${{Keeper-1.CLICKHOUSE_KEEPER_PASSWORD}}"
+          "defaultValue": "${{Keeper-1.CLICKHOUSE_KEEPER_PASSWORD}}",
+          "description": "Secret the replicas authenticate to Keeper with."
         },
         "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
-          "defaultValue": "${{ClickHouse HA.RAILWAY_PRIVATE_DOMAIN}}"
+          "defaultValue": "${{ClickHouse HA.RAILWAY_PRIVATE_DOMAIN}}",
+          "description": "More names for the server certificate: the private domain of ClickHouse HA."
         }
       },
       "volumeMounts": {
@@ -170,55 +185,72 @@
       },
       "variables": {
         "CLICKHOUSE_USER": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_USER}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_USER}}",
+          "description": "User created at boot."
         },
         "CLICKHOUSE_PASSWORD": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PASSWORD}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PASSWORD}}",
+          "description": "Password of the user. Applied on every boot, so changing it takes a redeploy."
         },
         "CLICKHOUSE_DB": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_DB}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_DB}}",
+          "description": "Database created on first boot."
         },
         "CLICKHOUSE_PORT": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PORT}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PORT}}",
+          "description": "HTTP interface port."
         },
         "CLICKHOUSE_NATIVE_PORT": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_NATIVE_PORT}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_NATIVE_PORT}}",
+          "description": "Native protocol port."
         },
         "SSL_CERT_DAYS": {
-          "defaultValue": "${{ClickHouse-1.SSL_CERT_DAYS}}"
+          "defaultValue": "${{ClickHouse-1.SSL_CERT_DAYS}}",
+          "description": "Validity of the server certificate, in days."
         },
         "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": {
-          "defaultValue": "${{ClickHouse-1.RAILWAY_DEPLOYMENT_DRAINING_SECONDS}}"
+          "defaultValue": "${{ClickHouse-1.RAILWAY_DEPLOYMENT_DRAINING_SECONDS}}",
+          "description": "Time the server gets to stop cleanly on a redeploy."
         },
         "CLICKHOUSE_REPLICATION_ENABLED": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_REPLICATION_ENABLED}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_REPLICATION_ENABLED}}",
+          "description": "Runs the server as a replica of the cluster."
         },
         "CLICKHOUSE_KEEPER_HOSTS": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_KEEPER_HOSTS}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_KEEPER_HOSTS}}",
+          "description": "ClickHouse Keeper nodes the replicas coordinate through."
         },
         "CLICKHOUSE_INTERSERVER_PASSWORD": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_INTERSERVER_PASSWORD}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_INTERSERVER_PASSWORD}}",
+          "description": "Secret the replicas authenticate to each other with."
         },
         "CLICKHOUSE_KEEPER_PASSWORD": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_KEEPER_PASSWORD}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_KEEPER_PASSWORD}}",
+          "description": "Secret the replicas authenticate to Keeper with."
         },
         "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_TLS_EXTRA_HOSTNAMES}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_TLS_EXTRA_HOSTNAMES}}",
+          "description": "More names for the server certificate: the private domain of ClickHouse HA."
         },
         "CLICKHOUSE_HOST": {
-          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}"
+          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}",
+          "description": "Private domain of this replica."
         },
         "CLICKHOUSE_URL": {
-          "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}"
+          "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}",
+          "description": "Private URL of this replica's HTTP interface. Applications use the one on ClickHouse HA."
         },
         "CLICKHOUSE_NATIVE_URL": {
-          "defaultValue": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}"
+          "defaultValue": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}",
+          "description": "Private URL of this replica's native protocol. Applications use the one on ClickHouse HA."
         },
         "CLICKHOUSE_REPLICA_JOIN_ONLY": {
-          "defaultValue": "true"
+          "defaultValue": "true",
+          "description": "Joins the databases the first replica registered in Keeper and never registers one itself."
         },
         "CLICKHOUSE_CA_HOST": {
-          "defaultValue": "${{ClickHouse-1.RAILWAY_PRIVATE_DOMAIN}}"
+          "defaultValue": "${{ClickHouse-1.RAILWAY_PRIVATE_DOMAIN}}",
+          "description": "Replica that signs this one's certificate, so the cluster has one certificate authority."
         }
       },
       "volumeMounts": {
@@ -250,16 +282,20 @@
       },
       "variables": {
         "CLICKHOUSE_MODE": {
-          "defaultValue": "keeper"
+          "defaultValue": "keeper",
+          "description": "Runs this service as a ClickHouse Keeper node."
         },
         "KEEPER_RAFT_HOSTS": {
-          "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}"
+          "defaultValue": "${{Keeper-1.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-2.RAILWAY_PRIVATE_DOMAIN}},${{Keeper-3.RAILWAY_PRIVATE_DOMAIN}}",
+          "description": "Keeper nodes, in the same order on every node: a node's Raft id is its position in the list."
         },
         "CLICKHOUSE_INTERSERVER_PASSWORD": {
-          "defaultValue": "${{secret(32)}}"
+          "defaultValue": "${{secret(32)}}",
+          "description": "Secret the replicas authenticate to each other with. Generated here; the replicas reference it."
         },
         "CLICKHOUSE_KEEPER_PASSWORD": {
-          "defaultValue": "${{secret(32)}}"
+          "defaultValue": "${{secret(32)}}",
+          "description": "Secret the replicas authenticate to Keeper with. Generated here; the replicas reference it."
         }
       },
       "volumeMounts": {
@@ -289,10 +325,12 @@
       },
       "variables": {
         "CLICKHOUSE_MODE": {
-          "defaultValue": "keeper"
+          "defaultValue": "keeper",
+          "description": "Runs this service as a ClickHouse Keeper node."
         },
         "KEEPER_RAFT_HOSTS": {
-          "defaultValue": "${{Keeper-1.KEEPER_RAFT_HOSTS}}"
+          "defaultValue": "${{Keeper-1.KEEPER_RAFT_HOSTS}}",
+          "description": "Keeper nodes, in the same order on every node: a node's Raft id is its position in the list."
         }
       },
       "volumeMounts": {
@@ -322,10 +360,12 @@
       },
       "variables": {
         "CLICKHOUSE_MODE": {
-          "defaultValue": "keeper"
+          "defaultValue": "keeper",
+          "description": "Runs this service as a ClickHouse Keeper node."
         },
         "KEEPER_RAFT_HOSTS": {
-          "defaultValue": "${{Keeper-1.KEEPER_RAFT_HOSTS}}"
+          "defaultValue": "${{Keeper-1.KEEPER_RAFT_HOSTS}}",
+          "description": "Keeper nodes, in the same order on every node: a node's Raft id is its position in the list."
         }
       },
       "volumeMounts": {
@@ -355,85 +395,112 @@
       },
       "variables": {
         "CLICKHOUSE_MODE": {
-          "defaultValue": "edge"
+          "defaultValue": "edge",
+          "description": "Runs this service as the HAProxy entry point of the cluster."
         },
         "CLICKHOUSE_NODES": {
-          "defaultValue": "${{ClickHouse-1.RAILWAY_PRIVATE_DOMAIN}},${{ClickHouse-2.RAILWAY_PRIVATE_DOMAIN}}"
+          "defaultValue": "${{ClickHouse-1.RAILWAY_PRIVATE_DOMAIN}},${{ClickHouse-2.RAILWAY_PRIVATE_DOMAIN}}",
+          "description": "Replicas HAProxy routes to."
         },
         "HEALTH_CHECK_PORT": {
-          "defaultValue": "8080"
+          "defaultValue": "8080",
+          "description": "Port of this service's health endpoint."
         },
         "HAPROXY_MAX_CONN": {
-          "defaultValue": "10000"
+          "defaultValue": "10000",
+          "description": "Most connections HAProxy holds at once."
         },
         "HAPROXY_TIMEOUT_CONNECT": {
-          "defaultValue": "10s"
+          "defaultValue": "10s",
+          "description": "Time HAProxy waits to open a connection to a replica."
         },
         "HAPROXY_TIMEOUT_CLIENT": {
-          "defaultValue": "30m"
+          "defaultValue": "30m",
+          "description": "Time a client connection may stay idle. A long query holds it idle until it answers."
         },
         "HAPROXY_TIMEOUT_SERVER": {
-          "defaultValue": "30m"
+          "defaultValue": "30m",
+          "description": "Time a replica may stay silent. A long query holds it silent until it answers."
         },
         "HAPROXY_TIMEOUT_CHECK": {
-          "defaultValue": "3s"
+          "defaultValue": "3s",
+          "description": "Time a replica gets to answer a health check."
         },
         "HAPROXY_CHECK_INTERVAL": {
-          "defaultValue": "3s"
+          "defaultValue": "3s",
+          "description": "Time between two health checks of a replica."
         },
         "CLICKHOUSE_USER": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_USER}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_USER}}",
+          "description": "User created at boot."
         },
         "CLICKHOUSE_PASSWORD": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PASSWORD}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_PASSWORD}}",
+          "description": "Password of the user. It is the first replica's."
         },
         "CLICKHOUSE_DB": {
-          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_DB}}"
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_DB}}",
+          "description": "Database created on first boot."
         },
         "CLICKHOUSE_HOST": {
-          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}"
+          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}",
+          "description": "Private domain of the cluster, served by HAProxy."
         },
         "CLICKHOUSE_PORT": {
-          "defaultValue": "8123"
+          "defaultValue": "8123",
+          "description": "HTTP interface port."
         },
         "CLICKHOUSE_NATIVE_PORT": {
-          "defaultValue": "9000"
+          "defaultValue": "9000",
+          "description": "Native protocol port."
         },
         "CLICKHOUSE_URL": {
-          "defaultValue": "http://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{ClickHouse-1.CLICKHOUSE_DB}}"
+          "defaultValue": "http://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{ClickHouse-1.CLICKHOUSE_DB}}",
+          "description": "Private URL of the HTTP interface, through HAProxy."
         },
         "CLICKHOUSE_NATIVE_URL": {
-          "defaultValue": "clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{ClickHouse-1.CLICKHOUSE_DB}}"
+          "defaultValue": "clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{ClickHouse-1.CLICKHOUSE_DB}}",
+          "description": "Private URL of the native protocol, through HAProxy."
         },
         "HOST": {
-          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}"
+          "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}",
+          "description": "Private domain of the cluster, served by HAProxy."
         },
         "PORT": {
-          "defaultValue": "8123"
+          "defaultValue": "8123",
+          "description": "HTTP interface port."
         },
         "HOST_PORT": {
-          "defaultValue": "${{HOST}}:${{PORT}}"
+          "defaultValue": "${{HOST}}:${{PORT}}",
+          "description": "Private host and port of the HTTP interface."
         },
         "DATABASE_URL": {
-          "defaultValue": "http://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{HOST}}:${{PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}"
+          "defaultValue": "http://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{HOST}}:${{PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}",
+          "description": "Private URL of the HTTP interface, through HAProxy."
         },
         "DATABASE_JDBC_URL": {
-          "defaultValue": "jdbc:clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{HOST}}:${{PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}"
+          "defaultValue": "jdbc:clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{HOST}}:${{PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}",
+          "description": "Private JDBC URL, through HAProxy."
         },
         "PUBLIC_HOST": {
-          "defaultValue": "${{RAILWAY_PUBLIC_DOMAIN}}"
+          "defaultValue": "${{RAILWAY_PUBLIC_DOMAIN}}",
+          "description": "Public domain of this service, once it has one."
         },
         "PUBLIC_PORT": {
-          "defaultValue": "443"
+          "defaultValue": "443",
+          "description": "Port of the public domain."
         },
         "PUBLIC_HOST_PORT": {
-          "defaultValue": "${{PUBLIC_HOST}}:${{PUBLIC_PORT}}"
+          "defaultValue": "${{PUBLIC_HOST}}:${{PUBLIC_PORT}}",
+          "description": "Public host and port, once this service has a public domain."
         },
         "PUBLIC_DATABASE_URL": {
-          "defaultValue": "https://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{PUBLIC_HOST}}:${{PUBLIC_PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}"
+          "defaultValue": "https://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{PUBLIC_HOST}}:${{PUBLIC_PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}",
+          "description": "Public URL of the HTTP interface, once this service has a public domain."
         },
         "PUBLIC_DATABASE_JDBC_URL": {
-          "defaultValue": "jdbc:clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{PUBLIC_HOST}}:${{PUBLIC_PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}"
+          "defaultValue": "jdbc:clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{PUBLIC_HOST}}:${{PUBLIC_PORT}}/${{ClickHouse-1.CLICKHOUSE_DB}}",
+          "description": "Public JDBC URL, once this service has a public domain."
         }
       },
       "clusterRole": "edge",
