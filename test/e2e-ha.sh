@@ -382,8 +382,10 @@ else
 	is "the database's own cluster answers without the dead replica when asked to skip it" \
 		"$(query "$S2" "SELECT getMacro('replica') FROM clusterAllReplicas('app', system.one) SETTINGS skip_unavailable_shards = 1")" "id-$S2"
 fi
-check "TLS through the edge verifies against the same CA on the other replica" \
-	docker exec "$S2" wget -qO- --ca-certificate="$TLS_DIR/cluster-ca.crt" "https://$EDGE:8443/ping"
+# Each listener of the edge checks the replicas on its own timer: the HTTPS one
+# may still hold the dead replica for a few seconds after the HTTP one let go.
+check "TLS through the edge verifies against the same CA on the other replica" eventually 30 \
+	docker exec "$S2" wget -T 5 --tries=1 -qO- --ca-certificate="$TLS_DIR/cluster-ca.crt" "https://$EDGE:8443/ping"
 docker start "$S1" >/dev/null
 check "it comes back healthy" wait_healthy "$S1"
 check "and catches up" eventually 30 count_is "$S1" app.events 100012
