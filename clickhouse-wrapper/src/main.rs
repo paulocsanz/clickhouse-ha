@@ -25,6 +25,7 @@ mod conversion;
 mod edge;
 mod health_server;
 mod keeper;
+mod log_retention;
 mod logs;
 mod process_manager;
 mod replication;

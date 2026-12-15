@@ -64,6 +64,10 @@ query() { # query <container> <password> <sql>
 	docker exec "$1" clickhouse-client --user default --password "$2" --query "$3"
 }
 
+ttl_days() { # ttl_days <container> <password> <system table>: the days of its TTL, empty without one
+	query "$1" "$2" "SELECT extract(create_table_query, 'TTL \\w+ \\+ toIntervalDay\\((\\d+)\\)') FROM system.tables WHERE database = 'system' AND name = '$3'"
+}
+
 fingerprint() { # fingerprint <container> <file>
 	docker exec "$1" openssl x509 -noout -fingerprint -sha256 -in "/var/lib/clickhouse/railway-tls/$2"
 }
@@ -170,10 +174,57 @@ D="$PREFIX-d"
 check "/health answers 200" wait_healthy "$D"
 check "no TLS listener is opened" bash -c "! docker exec $D wget -qO- --no-check-certificate https://localhost:8443/ping"
 
+echo "== retention of the system log tables"
+query "$D" "$PASSWORD" "SYSTEM FLUSH LOGS"
+[ "$(query "$D" "$PASSWORD" "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.tables WHERE database = 'system' AND engine = 'MergeTree' AND name LIKE '%\\_log' AND create_table_query NOT LIKE '% TTL %' ORDER BY name)")" = "opentelemetry_span_log" ] &&
+	pass "every log table has a retention, but the one upstream defines by its engine" ||
+	fail "every log table has a retention, but the one upstream defines by its engine"
+[ "$(ttl_days "$D" "$PASSWORD" query_log)" = "7" ] && [ "$(ttl_days "$D" "$PASSWORD" asynchronous_metric_log)" = "7" ] &&
+	pass "it is seven days unless set" || fail "it is seven days unless set"
+[ "$(ttl_days "$D" "$PASSWORD" asynchronous_insert_log)" = "3" ] &&
+	pass "a table upstream keeps for fewer days keeps upstream's" || fail "a table upstream keeps for fewer days keeps upstream's"
+query "$D" "$PASSWORD" "INSERT INTO system.query_log (event_date, event_time, query) VALUES (today() - 8, now() - INTERVAL 8 DAY, 'e2e-old'), (today() - 6, now() - INTERVAL 6 DAY, 'e2e-recent')"
+query "$D" "$PASSWORD" "OPTIMIZE TABLE system.query_log FINAL"
+[ "$(query "$D" "$PASSWORD" "SELECT arrayStringConcat(groupArray(query), ',') FROM system.query_log WHERE query IN ('e2e-old', 'e2e-recent')")" = "e2e-recent" ] &&
+	pass "a row older than the retention is gone, a newer one stays" || fail "a row older than the retention is gone, a newer one stays"
+[ "$(query "$D" "$PASSWORD" "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('text_log', 'trace_log', 'processors_profile_log', 'metric_log', 'asynchronous_metric_log')")" = "5" ] &&
+	pass "no log table is switched off, the heaviest five included" || fail "no log table is switched off, the heaviest five included"
+docker logs "$D" 2>&1 | grep -q 'Failed to flush system log\|"level":"error"' &&
+	fail "the server logs no error over it" || pass "the server logs no error over it"
+
+echo "== another retention on the same volume"
+docker stop -t 60 "$D" >/dev/null
+docker rm "$D" >/dev/null
+start "$PREFIX-f" "$PREFIX-plain" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_TLS_ENABLED=false \
+	-e CLICKHOUSE_LOG_RETENTION_DAYS=14
+F="$PREFIX-f"
+check "/health answers 200" wait_healthy "$F"
+query "$F" "$PASSWORD" "SYSTEM FLUSH LOGS"
+[ "$(ttl_days "$F" "$PASSWORD" query_log)" = "14" ] && pass "new rows go to a table with the new retention" || fail "new rows go to a table with the new retention"
+[ "$(ttl_days "$F" "$PASSWORD" query_log_0)" = "7" ] && [ "$(query "$F" "$PASSWORD" "SELECT count() > 0 FROM system.query_log_0")" = "1" ] &&
+	pass "the table from before is renamed, with its rows and its own retention" ||
+	fail "the table from before is renamed, with its rows and its own retention"
+docker stop -t 60 "$F" >/dev/null
+docker rm "$F" >/dev/null
+start "$PREFIX-g" "$PREFIX-plain" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_TLS_ENABLED=false \
+	-e CLICKHOUSE_LOG_RETENTION_DAYS=0
+G="$PREFIX-g"
+check "/health answers 200 with the retention off" wait_healthy "$G"
+query "$G" "$PASSWORD" "SYSTEM FLUSH LOGS"
+check "no drop-in is written" bash -c "! docker exec $G test -e /etc/clickhouse-server/config.d/defaults.xml"
+[ -z "$(ttl_days "$G" "$PASSWORD" query_log)" ] && [ "$(ttl_days "$G" "$PASSWORD" processors_profile_log)" = "30" ] &&
+	[ "$(query "$G" "$PASSWORD" "EXISTS TABLE system.text_log")" = "1" ] &&
+	pass "the tables are upstream's: query_log kept forever, processors_profile_log 30 days, text_log written" ||
+	fail "the tables are upstream's: query_log kept forever, processors_profile_log 30 days, text_log written"
+output=$(docker run --rm --label "$LABEL" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_LOG_RETENTION_DAYS=7d "$IMAGE" 2>&1) && status=0 || status=$?
+[ "$status" -ne 0 ] && grep -q "CLICKHOUSE_LOG_RETENTION_DAYS must be a whole number of days" <<<"$output" &&
+	pass "a retention that is not a number of days stops the boot and says so" ||
+	fail "a retention that is not a number of days stops the boot and says so"
+
 echo "== the operator's own XML"
 docker volume create --label "$LABEL" "$PREFIX-extra" >/dev/null
 start "$PREFIX-e" "$PREFIX-extra" -e "CLICKHOUSE_PASSWORD=$PASSWORD" \
-	-e 'CLICKHOUSE_EXTRA_CONFIG_XML=<clickhouse><max_table_size_to_drop>12345</max_table_size_to_drop><logger><console>0</console></logger></clickhouse>' \
+	-e 'CLICKHOUSE_EXTRA_CONFIG_XML=<clickhouse><max_table_size_to_drop>12345</max_table_size_to_drop><logger><console>0</console></logger><trace_log remove="remove"/><query_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_log><part_log replace="replace"><engine>ENGINE = MergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (event_date, event_time)</engine></part_log></clickhouse>' \
 	-e 'CLICKHOUSE_EXTRA_USERS_XML=<clickhouse><profiles><default><max_threads>3</max_threads></default></profiles></clickhouse>'
 E="$PREFIX-e"
 check "/health answers 200" wait_healthy "$E"
@@ -185,6 +236,47 @@ extra_logs=$(docker logs "$E" 2>&1)
 grep -q '"logger":"Application","message":"Starting ClickHouse' <<<"$extra_logs" &&
 	pass "what the wrapper sets wins over it (logs stay on the console)" ||
 	fail "what the wrapper sets wins over it (logs stay on the console)"
+query "$E" "$PASSWORD" "SYSTEM FLUSH LOGS"
+[ "$(ttl_days "$E" "$PASSWORD" query_log)" = "30" ] && [ -z "$(ttl_days "$E" "$PASSWORD" part_log)" ] &&
+	[ "$(query "$E" "$PASSWORD" "EXISTS TABLE system.part_log")$(query "$E" "$PASSWORD" "EXISTS TABLE system.trace_log")" = "10" ] &&
+	pass "a log table it names is its own: its TTL, its engine, its removal" ||
+	fail "a log table it names is its own: its TTL, its engine, its removal"
+[ "$(ttl_days "$E" "$PASSWORD" metric_log)" = "7" ] && [ "$(ttl_days "$E" "$PASSWORD" text_log)" = "7" ] &&
+	pass "the log tables it does not name keep the retention" || fail "the log tables it does not name keep the retention"
+
+echo "== the templates' own variables"
+# The XML each template file declares, with the reference in it rendered as
+# the platform renders it.
+template_xml() { # template_xml <template file> <days>
+	python3 - "$1" "$2" <<'PY'
+import json, sys
+services = json.load(open(sys.argv[1]))["services"].values()
+xml = next(
+    v["defaultValue"]
+    for s in services
+    for name, v in s["variables"].items()
+    if name == "CLICKHOUSE_EXTRA_CONFIG_XML" and "<clickhouse>" in v["defaultValue"]
+)
+print(xml.replace("${{CLICKHOUSE_LOG_RETENTION_DAYS}}", sys.argv[2]), end="")
+PY
+}
+for template in clickhouse clickhouse-ha; do
+	T="$PREFIX-t-$template"
+	docker volume create --label "$LABEL" "$T" >/dev/null
+	start "$T" "$T" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_TLS_ENABLED=false \
+		-e CLICKHOUSE_LOG_RETENTION_DAYS=7 -e "CLICKHOUSE_EXTRA_CONFIG_XML=$(template_xml "template/$template.json" 7)"
+	check "$template.json: /health answers 200" wait_healthy "$T"
+	query "$T" "$PASSWORD" "SELECT 1 FORMAT Null"
+	query "$T" "$PASSWORD" "SYSTEM FLUSH LOGS"
+	[ "$(query "$T" "$PASSWORD" "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('trace_log', 'text_log', 'metric_log', 'asynchronous_metric_log', 'processors_profile_log', 'query_metric_log', 'query_thread_log', 'query_views_log', 'asynchronous_insert_log', 'opentelemetry_span_log', 'background_schedule_pool_log')")" = "0" ] &&
+		pass "$template.json: the eleven high-volume log tables are not written" ||
+		fail "$template.json: the eleven high-volume log tables are not written"
+	[ "$(ttl_days "$T" "$PASSWORD" query_log)$(ttl_days "$T" "$PASSWORD" part_log)$(ttl_days "$T" "$PASSWORD" error_log)" = "777" ] &&
+		[ "$(ttl_days "$T" "$PASSWORD" backup_log)" = "7" ] &&
+		pass "$template.json: the tables it keeps, named in the XML or not, hold the days" ||
+		fail "$template.json: the tables it keeps, named in the XML or not, hold the days"
+	docker rm -f "$T" >/dev/null
+done
 
 echo
 if [ "$FAILURES" -eq 0 ]; then

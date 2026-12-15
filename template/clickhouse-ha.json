@@ -80,6 +80,17 @@
         "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
           "defaultValue": "${{ClickHouse HA.RAILWAY_PRIVATE_DOMAIN}}",
           "description": "More names for the server certificate: the private domain of ClickHouse HA."
+        },
+        "CLICKHOUSE_LOG_RETENTION_DAYS": {
+          "defaultValue": "7",
+          "preserveExisting": true,
+          "description": "Days the server keeps the rows of its system log tables, such as the query log."
+        },
+        "CLICKHOUSE_EXTRA_CONFIG_XML": {
+          "defaultValue": "<clickhouse>\n  <!-- High-volume diagnostic logs: disabled -->\n  <trace_log remove=\"remove\"/>\n  <text_log remove=\"remove\"/>\n  <metric_log remove=\"remove\"/>\n  <asynchronous_metric_log remove=\"remove\"/>\n  <processors_profile_log remove=\"remove\"/>\n  <query_metric_log remove=\"remove\"/>\n  <query_thread_log remove=\"remove\"/>\n  <query_views_log remove=\"remove\"/>\n  <asynchronous_insert_log remove=\"remove\"/>\n  <opentelemetry_span_log remove=\"remove\"/>\n  <background_schedule_pool_log remove=\"remove\"/>\n\n  <!-- Useful logs: kept for CLICKHOUSE_LOG_RETENTION_DAYS days -->\n  <query_log><ttl>event_date + INTERVAL ${{CLICKHOUSE_LOG_RETENTION_DAYS}} DAY DELETE</ttl></query_log>\n  <part_log><ttl>event_date + INTERVAL ${{CLICKHOUSE_LOG_RETENTION_DAYS}} DAY DELETE</ttl></part_log>\n  <error_log><ttl>event_date + INTERVAL ${{CLICKHOUSE_LOG_RETENTION_DAYS}} DAY DELETE</ttl></error_log>\n</clickhouse>",
+          "preserveExisting": true,
+          "isOptional": true,
+          "description": "Extra server configuration. The default switches the high-volume system log tables off; edit it to choose which ones the server writes."
         }
       },
       "volumeMounts": {
@@ -231,6 +242,15 @@
         "CLICKHOUSE_TLS_EXTRA_HOSTNAMES": {
           "defaultValue": "${{ClickHouse-1.CLICKHOUSE_TLS_EXTRA_HOSTNAMES}}",
           "description": "More names for the server certificate: the private domain of ClickHouse HA."
+        },
+        "CLICKHOUSE_LOG_RETENTION_DAYS": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_LOG_RETENTION_DAYS}}",
+          "description": "Days the server keeps the rows of its system log tables, such as the query log."
+        },
+        "CLICKHOUSE_EXTRA_CONFIG_XML": {
+          "defaultValue": "${{ClickHouse-1.CLICKHOUSE_EXTRA_CONFIG_XML}}",
+          "isOptional": true,
+          "description": "Extra server configuration. The default switches the high-volume system log tables off; edit it to choose which ones the server writes."
         },
         "CLICKHOUSE_HOST": {
           "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}",
