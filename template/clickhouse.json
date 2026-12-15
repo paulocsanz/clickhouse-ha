@@ -87,7 +87,7 @@
           "passwordReset": "redeploy"
         }
       },
-      "haTemplateCode": "clickhouse-ha-1"
+      "haTemplateCode": "clickhouse-ha-db"
     }
   }
 }
