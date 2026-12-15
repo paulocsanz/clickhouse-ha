@@ -125,10 +125,29 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// The whole request configuration of the CA. Not `-addext` on top of the
+/// system's: OpenSSL 1.1.1 (the images before 25) then writes the basic
+/// constraints twice, once from each, and nothing verifies against a CA
+/// that repeats an extension.
+const CA_REQUEST: &str = "[req]\n\
+     distinguished_name = name\n\
+     x509_extensions = ca\n\
+     prompt = no\n\
+     [name]\n\
+     CN = Railway ClickHouse CA\n\
+     [ca]\n\
+     basicConstraints = critical,CA:TRUE\n\
+     keyUsage = critical,keyCertSign,cRLSign\n\
+     subjectKeyIdentifier = hash\n";
+
 fn generate_ca(ca: &Path, ca_key: &Path) -> Result<()> {
-    openssl(&[
+    let request = ca.with_extension("cnf");
+    std::fs::write(&request, CA_REQUEST).with_context(|| format!("failed to write {}", request.display()))?;
+    let made = openssl(&[
         "req",
         "-x509",
+        "-config",
+        &request.to_string_lossy(),
         "-newkey",
         "ec",
         "-pkeyopt",
@@ -140,13 +159,9 @@ fn generate_ca(ca: &Path, ca_key: &Path) -> Result<()> {
         &ca.to_string_lossy(),
         "-days",
         &CA_DAYS.to_string(),
-        "-subj",
-        "/CN=Railway ClickHouse CA",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-    ])?;
+    ]);
+    let _ = std::fs::remove_file(&request);
+    made?;
     std::fs::set_permissions(ca_key, std::fs::Permissions::from_mode(0o600))
         .context("failed to restrict the CA key")
 }
