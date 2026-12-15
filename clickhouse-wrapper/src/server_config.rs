@@ -405,6 +405,27 @@ pub fn write_extra(config_d: &Path, xml: Option<&str>) -> Result<()> {
     }
 }
 
+/// The first release whose server reads its certificate again when the files
+/// change. An older one does only when it reads its configuration again,
+/// which it does when a configuration file is newer than the last it read.
+const FIRST_RELEASE_THAT_WATCHES_ITS_CERTIFICATE: (u32, u32) = (23, 8);
+
+/// After the certificate was replaced under a running server: on a release
+/// that does not watch the files, give the drop-in a new modification time,
+/// so that the server reads its configuration, and with it the certificate,
+/// again. The drop-in itself is unchanged.
+pub fn reread_certificate(config_d: &Path, release: Option<(u32, u32)>) -> Result<()> {
+    if release.is_none_or(|release| release >= FIRST_RELEASE_THAT_WATCHES_ITS_CERTIFICATE) {
+        return Ok(());
+    }
+    let path = config_d.join(DROP_IN_NAME);
+    std::fs::File::options()
+        .append(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+        .with_context(|| format!("failed to touch {}", path.display()))
+}
+
 /// Point `clickhouse-client` in this container at the CA that signed the
 /// server's certificate.
 pub fn write_client(tls: &TlsFiles) -> Result<()> {
@@ -559,6 +580,25 @@ mod tests {
         assert!(!declares(Some((26, 11))));
         // A release that cannot be read is taken for a new one.
         assert!(!declares(None));
+    }
+
+    #[test]
+    fn a_server_before_23_8_is_made_to_read_its_certificate_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DROP_IN_NAME);
+        std::fs::write(&path, "<clickhouse/>").unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options().append(true).open(&path).unwrap().set_modified(long_ago).unwrap();
+        let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // A server that watches the files, and one whose release is unknown, are left alone.
+        reread_certificate(dir.path(), Some((23, 8))).unwrap();
+        reread_certificate(dir.path(), None).unwrap();
+        assert_eq!(modified(), long_ago);
+
+        reread_certificate(dir.path(), Some((23, 3))).unwrap();
+        assert!(modified() > long_ago);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "<clickhouse/>");
     }
 
     #[test]

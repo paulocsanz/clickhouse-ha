@@ -181,9 +181,15 @@ async fn run_server(args: &[String]) -> Result<()> {
             config.data_dir.clone(),
             tls.clone(),
             cluster,
-            |files| {
-                if let Err(e) = server_config::write_client(files) {
-                    error!(error = %format!("{e:#}"), "could not point the client at the cluster's CA");
+            {
+                let config_d = config.config_d.clone();
+                move |files| {
+                    if let Err(e) = server_config::write_client(files) {
+                        error!(error = %format!("{e:#}"), "could not point the client at the cluster's CA");
+                    }
+                    if let Err(e) = server_config::reread_certificate(&config_d, release) {
+                        error!(error = %format!("{e:#}"), "the server may still serve its old certificate");
+                    }
                 }
             },
         ));
