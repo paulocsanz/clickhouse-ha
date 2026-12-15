@@ -77,8 +77,13 @@ const KEEPER_DISCOVERY: &str = "/clickhouse/discovery";
 /// The named collection every replicated database reads the credential of
 /// its own cluster from (the cluster named after the database).
 const CLUSTER_COLLECTION: &str = "railway_cluster";
-/// The last release, as `(year, month)`, on which [`CLUSTER_NAME`] is
-/// declared: the last one that re-reads the list of replicas on a timer.
+/// The first release, as `(year, month)`, on which [`CLUSTER_NAME`] is
+/// declared: the first whose discovery takes a secret. Before, a query sent
+/// through it reaches the other replicas as a user with no password, which
+/// they refuse.
+const FIRST_RELEASE_WITH_DISCOVERY: (u32, u32) = (24, 1);
+/// The last release on which it is declared: the last one that re-reads the
+/// list of replicas on a timer.
 const LAST_RELEASE_WITH_DISCOVERY: (u32, u32) = (25, 11);
 pub const HTTPS_PORT: u16 = 8443;
 pub const NATIVE_TLS_PORT: u16 = 9440;
@@ -217,7 +222,12 @@ impl BetweenReplicas {
     /// `release` is the server's, `None` when it could not be read: then
     /// `all_replicas` is left out, as on the newest release.
     pub fn new(secret: String, release: Option<(u32, u32)>) -> Self {
-        Self { secret, discovery: release.is_some_and(|release| release <= LAST_RELEASE_WITH_DISCOVERY) }
+        Self {
+            secret,
+            discovery: release.is_some_and(|release| {
+                (FIRST_RELEASE_WITH_DISCOVERY..=LAST_RELEASE_WITH_DISCOVERY).contains(&release)
+            }),
+        }
     }
 }
 
@@ -243,7 +253,7 @@ pub fn server_release() -> Option<(u32, u32)> {
 ///   for the cluster ClickHouse names after the database. From 25.10 that
 ///   cluster lists the replicas by `interserver_http_host`; before, by the
 ///   container's hostname, and no setting changes that.
-/// - `all_replicas`, up to 25.11: each replica registers `own_host` and its
+/// - `all_replicas`, from 24.1 to 25.11: each replica registers `own_host` and its
 ///   native port in Keeper for as long as its session there lives, so the
 ///   cluster is the replicas that are up. The server reads `<discovery>`
 ///   only with the `allow_experimental_cluster_discovery` switch.
@@ -530,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn all_replicas_is_declared_only_while_the_server_re_reads_the_list() {
+    fn all_replicas_is_declared_only_where_it_takes_a_secret_and_re_reads_the_list() {
         let declares = |release| {
             let xml = render_clusters("ch-1.internal", &BetweenReplicas::new("derived".into(), release));
             // The secret of a database's own cluster is there on every release.
@@ -538,6 +548,10 @@ mod tests {
             assert_eq!(xml.contains("<discovery>"), xml.contains("allow_experimental_cluster_discovery"));
             xml.contains("<all_replicas>")
         };
+        // Before 24.1 its discovery takes no secret.
+        assert!(!declares(Some((23, 3))));
+        assert!(!declares(Some((23, 12))));
+        assert!(declares(Some((24, 1))));
         assert!(declares(Some((25, 8))));
         assert!(declares(Some((25, 11))));
         assert!(!declares(Some((25, 12))));
