@@ -46,7 +46,7 @@
           "description": "Private URL of the HTTP interface.",
           "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}"
         },
-        "NATIVE_DATABASE_URL": {
+        "DATABASE_TCP_URL": {
           "isOptional": false,
           "description": "Private URL of the native protocol.",
           "defaultValue": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}"
