@@ -174,11 +174,12 @@
           "defaultValue": 2
         },
         "supportedImageMajorVersions": [
+          23,
           24,
           25,
           26
         ],
-        "minimumImageMinorVersion": "24.2",
+        "minimumImageMinorVersion": "23.3",
         "pinToMinorVersion": true,
         "edgeHttpPort": 8123
       }

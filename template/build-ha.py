@@ -171,12 +171,11 @@ services = {
                 "options": [1, 2],
                 "defaultValue": 2,
             },
-            # 24.2 is the first release with the convert_to_replicated flag,
-            # which the conversion relies on. The image build checks the same.
-            # Every node runs the image of the minor the standalone server
-            # ran: the conversion never changes the version.
-            "supportedImageMajorVersions": [24, 25, 26],
-            "minimumImageMinorVersion": "24.2",
+            # 23.3 is the oldest release both suites pass on; the image build
+            # checks the same. Every node runs the image of the minor the
+            # standalone server ran: the conversion never changes the version.
+            "supportedImageMajorVersions": [23, 24, 25, 26],
+            "minimumImageMinorVersion": "23.3",
             "pinToMinorVersion": True,
             # HAProxy serves the HTTP interface here, so a Railway domain on
             # the database moves to it at conversion.

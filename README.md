@@ -195,7 +195,8 @@ release:
 |---|---|---|
 | 25.12 and later | the one named after a replicated database | `clusterAllReplicas('railway', system.query_log)` |
 | 25.10, 25.11 | either | |
-| 25.9 and earlier | `all_replicas` | `clusterAllReplicas('all_replicas', system.query_log)` |
+| 24.1 to 25.9 | `all_replicas` | `clusterAllReplicas('all_replicas', system.query_log)` |
+| 23.x | none: ask each replica | |
 
 ```sql
 SELECT hostName(), count() FROM clusterAllReplicas('railway', system.query_log) GROUP BY 1
@@ -210,6 +211,9 @@ SELECT hostName(), count() FROM clusterAllReplicas('railway', system.query_log) 
 - `all_replicas` is the replicas that are up, by private domain. Each one registers itself in Keeper
   (`/clickhouse/discovery/all_replicas`) for as long as it runs; none is told the list. A replica that dies leaves
   the cluster when its Keeper session ends (17 and 24 seconds in two runs); until then the query fails on it.
+- **`all_replicas` is not declared before 24.1.** Its list in Keeper takes the secret between replicas only from
+  24.1: before that the cluster lists every replica and the other one refuses the query (`Authentication failed`,
+  seen on 23.3, 23.8 and 23.12). On 23.x no cluster reaches every replica in one query: ask each replica.
 - **`all_replicas` is not declared from 25.12.** Upstream stopped re-reading its list on a timer there: a replica
   that could not reach Keeper for longer than its session lasts was missing from the list until it restarted, and
   the query answered with fewer rows and no error (seen on 26.8, the replica still missing 5 minutes later; on 25.8
@@ -301,12 +305,12 @@ standalone server ran. Run both suites with `IMAGE` built on a version before pu
 | 26.1 to 26.11 | passes | passes |
 | 25.8 to 25.12 | passes | passes |
 | 24.2 to 25.7 | passes (every minor run) | passes (every minor run) |
-| 23.x, 24.1 | not run | cannot work: no `convert_to_replicated` flag (it came with 24.2). The image build fails on these |
+| 23.3 to 24.1 | passes (every minor run) | passes (every minor run) |
+| 23.1, 23.2 | not run | not run. The image build fails on these |
 
-The template's conversion gate says the same (`template/build-ha.py`): majors 24, 25 and 26, from 24.2 on. A
+The template's conversion gate says the same (`template/build-ha.py`): majors 23 to 26, from 23.3 on. A
 conversion never changes the version: every node starts on the image of the `major.minor` the standalone server
-ran. A service on 23.x or 24.1 is refused before a service is created: those releases have no
-`convert_to_replicated` flag, and converting their tables without it is not built yet.
+ran. A service on 23.1 or 23.2 is refused before a service is created: nothing was run there.
 
 A Railway domain on the database moves to HAProxy at conversion (`edgeHttpPort`), which serves the HTTP interface
 on the same port.
@@ -338,6 +342,29 @@ What differs before 25.8, and the wrapper handles:
 - `clickhouse-keeper-client` has no `--identity` before 25, so it cannot read what the replicas created in Keeper
   with `CLICKHOUSE_KEEPER_PASSWORD` set. Read it through a replica (`system.zookeeper`).
 
+What differs before 24.2:
+
+- **No `convert_to_replicated` flag**, which from 24.2 makes the server turn a MergeTree table into its replicated
+  form when it starts. The wrapper rewrites the table's definition on the volume itself, before the server starts:
+  `ENGINE = MergeTree(...)` becomes `ENGINE = ReplicatedMergeTree('/clickhouse/tables/{uuid}/{shard}',
+  '{replica}', ...)`, the path and the replica name the flag gives. The server loads the table read-only and the
+  wrapper registers it in Keeper (`SYSTEM RESTORE REPLICA`): the step that, on a newer release, finishes a
+  conversion that was stopped halfway. A definition whose engine line it cannot read is left as it is, with a
+  warning.
+- **No cluster reaches every replica on 23.x**: see "Querying every replica".
+- **No `MOVE ... TO replicated` before 23.8.** The users and roles the standalone server had are written to Keeper
+  by the wrapper, the way the server lays them out there (the text of each one's file under its id, the id under
+  its name), at the start that registers the databases; they leave the directory on the volume before the start
+  that follows. Ids are kept, so grants and roles hold, and no shape is left out. One whose name or id Keeper
+  already has for another stays on the first replica, with a warning.
+- **The server does not watch its certificate before 23.8**: it reads it again only with its configuration. When
+  a replica gets its certificate from the first one under a running server, the wrapper gives its drop-in a new
+  modification time, and the server reads both again. No restart.
+- 23.3 and 23.4 ship no `clickhouse-keeper-client`.
+- Upstream's, not handled: the entrypoint of 23.3.22, 23.12.6 and 24.1.8 makes no `CLICKHOUSE_DB` on a fresh volume
+  (23.8.16 does; a conversion has its databases already). The client of 23.3 takes `CLICKHOUSE_PASSWORD` of its
+  environment over `--password`: inside the container, another user's login needs that variable unset.
+
 What differs before 26, and the wrapper handles: a server that starts with a `Replicated` database Keeper has
 never seen creates the database's path there itself, empty (so "in Keeper" means "has a replica registered");
 `system.database_replicas` came with 25.9 (`/role` reads the same two pointers from Keeper without it); a conversion
@@ -352,8 +379,8 @@ leaves the parts a merge or a mutation had replaced in `detached/` under their o
   `mntr` and `ruok` commands, and the Raft port 9234. A cluster created before the secret existed keeps its old
   nodes open.
 - A replica follows a replaced cluster CA only when its certificate is next due (see "One CA for the cluster").
-- One cluster name for "every replica" on every release: `all_replicas` exists up to 25.11 only (see "Querying
-  every replica").
+- One cluster name for "every replica" on every release: `all_replicas` exists from 24.1 to 25.11 only, and 23.x
+  has none (see "Querying every replica").
 - Changing the number of Keeper nodes.
 - Recovery when every Keeper volume is lost.
 - Live password rotation (`POST /credentials/rotate`).
