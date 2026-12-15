@@ -7,6 +7,9 @@
 //! read sees the write that came before it; spreading them would not, because
 //! replication is asynchronous.
 //!
+//! The health check is written the way every HAProxy from 2.0 reads it (the
+//! images before 25 are built on a distribution that ships 2.0).
+//!
 //! TCP passthrough on the four client ports. TLS is not terminated here: a
 //! client on 8443 or 9440 gets the replica's own certificate.
 
@@ -125,8 +128,7 @@ pub fn render(config: &EdgeConfig) -> String {
              listen clickhouse_{name}\n\
              \x20   bind :::{port} v4v6\n\
              \x20   balance first\n\
-             \x20   option httpchk\n\
-             \x20   http-check send meth GET uri /health\n\
+             \x20   option httpchk GET /health\n\
              \x20   http-check expect status 200\n\
              \x20   default-server check port {health} inter {interval} fall 2 rise 2 \
              resolvers railway init-addr last,libc,none on-marked-down shutdown-sessions\n",
@@ -178,6 +180,9 @@ mod tests {
             assert!(cfg.contains(&format!("server node2 ch-2.railway.internal:{port}\n")));
         }
         assert_eq!(cfg.matches("check port 8080").count(), 4);
+        // The form HAProxy 2.0 reads too; `http-check send` came with 2.2.
+        assert_eq!(cfg.matches("option httpchk GET /health\n").count(), 4);
+        assert!(!cfg.contains("http-check send"));
         assert_eq!(cfg.matches("balance first").count(), 4);
         assert!(cfg.contains("bind :::8404 v4v6"));
     }
