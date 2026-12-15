@@ -5,6 +5,13 @@
 //! another name. The wrapper writes the Keeper configuration, starts it as the
 //! `clickhouse` user and supervises it like the server.
 //!
+//! Everything Keeper keeps goes under `coordination/` on the volume. The logs
+//! and the snapshots are placed by name; `storage_path` and `path` name the
+//! same directory for whatever else a release puts on disk, which otherwise
+//! goes to `/var/lib/clickhouse-keeper`, a path the `clickhouse` user cannot
+//! create: before 25 a RocksDB directory made at every start (`storage_path`),
+//! before 24.8 the processed copy of the configuration (`path`).
+//!
 //! Membership is fixed by `KEEPER_RAFT_HOSTS`, the same comma-separated list
 //! of hostnames on every node. A node's Raft id is its position in that list,
 //! so the list must not be reordered once the ensemble has started.
@@ -78,16 +85,19 @@ pub fn render(config: &KeeperConfig, listen_host: Option<&str>) -> String {
          \x20       </formatting>\n\
          \x20   </logger>\n\
          \x20   <listen_host>{listen}</listen_host>\n\
+         \x20   <path>{storage}</path>\n\
          \x20   <keeper_server>\n\
          \x20       <tcp_port>{CLIENT_PORT}</tcp_port>\n\
          \x20       <server_id>{id}</server_id>\n\
          \x20       <four_letter_word_white_list>{FOUR_LETTER_WORDS}</four_letter_word_white_list>\n\
+         \x20       <storage_path>{storage}</storage_path>\n\
          \x20       <log_storage_path>{logs}</log_storage_path>\n\
          \x20       <snapshot_storage_path>{snapshots}</snapshot_storage_path>\n\
          \x20       <raft_configuration>\n",
         level = config.log_level,
         listen = listen_host.unwrap_or("::"),
         id = config.server_id,
+        storage = coordination.display(),
         logs = coordination.join("logs").display(),
         snapshots = coordination.join("snapshots").display(),
     );
@@ -231,6 +241,8 @@ mod tests {
         assert!(xml.contains(
             "<server><id>3</id><hostname>k3.railway.internal</hostname><port>9234</port></server>"
         ));
+        assert!(xml.contains("<storage_path>/var/lib/clickhouse/coordination</storage_path>"));
+        assert!(xml.contains("    <path>/var/lib/clickhouse/coordination</path>\n    <keeper_server>"));
         assert!(xml.contains("<log_storage_path>/var/lib/clickhouse/coordination/logs</log_storage_path>"));
     }
 
