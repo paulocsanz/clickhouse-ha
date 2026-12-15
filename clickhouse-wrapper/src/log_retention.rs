@@ -148,6 +148,22 @@ pub fn render(tables: &[(String, u32)]) -> String {
     xml
 }
 
+/// The retention the server gives a table when upstream's file is silent
+/// about it. Up to 26.9 the file spells these out; from 26.10 it carries them
+/// as comments and the server has them built in, where the wrapper cannot
+/// read them.
+const BUILT_IN_DAYS: &[(&str, u32)] = &[
+    ("asynchronous_insert_log", 3),
+    ("processors_profile_log", 30),
+    ("aggregated_zookeeper_log", 30),
+    ("blob_storage_log", 30),
+    ("zookeeper_connection_log", 30),
+];
+
+fn built_in_days(table: &str) -> Option<u32> {
+    BUILT_IN_DAYS.iter().find(|(name, _)| *name == table).map(|(_, days)| *days)
+}
+
 /// The tables the drop-in covers, each with its days: upstream's, less the
 /// ones with an engine of their own and the ones the operator's XML names.
 pub fn covered(upstream: &str, operator: Option<&str>, days: u32) -> Vec<(String, u32)> {
@@ -155,7 +171,10 @@ pub fn covered(upstream: &str, operator: Option<&str>, days: u32) -> Vec<(String
     declared_log_tables(upstream)
         .into_iter()
         .filter(|table| !table.own_engine && !theirs.iter().any(|t| t.name == table.name))
-        .map(|table| (table.name, table.ttl_days.map_or(days, |upstream| upstream.min(days))))
+        .map(|table| {
+            let upstream = table.ttl_days.or_else(|| built_in_days(&table.name));
+            (table.name, upstream.map_or(days, |upstream| upstream.min(days)))
+        })
         .collect()
 }
 
@@ -285,6 +304,22 @@ mod tests {
         assert_eq!(days_of(7), row(7, 3, 7));
         assert_eq!(days_of(2), row(2, 2, 2));
         assert_eq!(days_of(90), row(90, 3, 30));
+    }
+
+    #[test]
+    fn a_retention_built_into_the_server_counts_when_the_file_is_silent() {
+        // 26.10 on: the file keeps the table and comments its retention out.
+        let silent = "<clickhouse>\n\
+            <asynchronous_insert_log>\n\
+                <!-- <ttl>event_date + INTERVAL 3 DAY</ttl> -->\n\
+            </asynchronous_insert_log>\n\
+            <blob_storage_log></blob_storage_log>\n\
+            <query_log></query_log>\n\
+        </clickhouse>";
+        let days_of = |days| covered(silent, None, days).into_iter().map(|(_, days)| days).collect::<Vec<_>>();
+        assert_eq!(days_of(7), [3, 7, 7]);
+        assert_eq!(days_of(90), [3, 30, 90]);
+        assert_eq!(days_of(2), [2, 2, 2]);
     }
 
     #[test]
