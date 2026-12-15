@@ -117,6 +117,14 @@ count_is() { # count_is <container> <table> <expected>
 	[ "$(query "$1" "SELECT count() FROM $2" 2>/dev/null)" = "$3" ]
 }
 
+reads_as() { # reads_as <container> <user> <password>: that user logs in there and reads app.events
+	[ "$(docker exec "$1" clickhouse-client --host localhost --user "$2" --password "$3" --query "SELECT count() > 0 FROM app.events" 2>/dev/null)" = 1 ]
+}
+
+users_in() { # users_in <container> <storage>: the users that storage holds there
+	query "$1" "SELECT name FROM system.users WHERE storage = '$2' ORDER BY name" | paste -sd, -
+}
+
 TLS_DIR=/var/lib/clickhouse/railway-tls
 
 fingerprint() { # fingerprint <container> <file in the TLS directory>
@@ -198,6 +206,8 @@ query "$S1" "CREATE TABLE app.local_only (x UInt8) ENGINE = Log"
 query "$S1" "INSERT INTO app.local_only VALUES (1)"
 query "$S1" "CREATE TABLE default.d (x UInt8) ENGINE = MergeTree ORDER BY x"
 query "$S1" "INSERT INTO default.d VALUES (1), (2)"
+query "$S1" "CREATE ROLE reader; GRANT SELECT ON app.* TO reader; CREATE USER analyst IDENTIFIED BY 'analyst-pass-1'; GRANT reader TO analyst"
+check "a user made with SQL reads through its role" reads_as "$S1" analyst analyst-pass-1
 is "tables start unreplicated" "$(engine_of "$S1" app events)" "MergeTree"
 STANDALONE_CA=$(fingerprint "$S1" ca.crt)
 is "a standalone answers no signing request" "$(docker exec "$S1" wget -qO /dev/null -S --post-data '{}' http://127.0.0.1:8080/tls/sign 2>&1 | awk '/^  HTTP\//{code=$2} END{print code}')" "404"
@@ -221,6 +231,9 @@ is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM syst
 is "the replica is named after the service id" "$(query "$S1" "SELECT DISTINCT replica_name FROM system.replicas")" "id-$S1"
 check "a table that would not replicate is refused" \
 	bash -c "docker exec $S1 clickhouse-client --host localhost --password $PASSWORD --query 'CREATE TABLE app.plain (x UInt8) ENGINE = MergeTree ORDER BY x' 2>&1 | grep -q 'are allowed in a Replicated database'"
+check "the user made while standalone moves to Keeper" eventually 30 \
+	bash -c "[ \"\$(docker exec $S1 clickhouse-client --host localhost --password $PASSWORD --query \"SELECT storage FROM system.users WHERE name = 'analyst'\")\" = replicated ]"
+check "and still reads through its role" reads_as "$S1" analyst analyst-pass-1
 docker exec "$S1" stat -c '%a %U' /etc/clickhouse-server/config.d/railway.xml | grep -q '^640 clickhouse$' &&
 	pass "the drop-in with the cluster credentials is not world-readable" ||
 	fail "the drop-in with the cluster credentials is not world-readable"
@@ -237,6 +250,9 @@ check "and of the ReplacingMergeTree table" eventually 30 count_is "$S2" app.lat
 check "and of the table in the default database" eventually 30 count_is "$S2" default.d 2
 is "the view answers on it" "$(query "$S2" "SELECT c FROM app.total")" "100000"
 is "a Log table keeps its rows on the first node only" "$(query "$S2" "SELECT count() FROM app.local_only")" "0"
+check "the user of the first replica logs in on it" reads_as "$S2" analyst analyst-pass-1
+query "$S2" "CREATE USER loader IDENTIFIED BY 'loader-pass-1'; GRANT reader TO loader"
+check "a user made on one replica logs in on the other" eventually 15 reads_as "$S1" loader loader-pass-1
 query "$S2" "INSERT INTO app.events SELECT number + 1000000, 'from-s2' FROM numbers(7)"
 check "a write on the new replica reaches the first" eventually 30 count_is "$S1" app.events 100007
 query "$S2" "CREATE TABLE app.created_on_s2 (x UInt8) ENGINE = ReplicatedMergeTree ORDER BY x" >/dev/null
@@ -459,6 +475,9 @@ is "every row is still there" "$(query "$S1" "SELECT count() FROM app.events")" 
 is "the view answers" "$(query "$S1" "SELECT c FROM app.total")" "100015"
 is "the Log table kept its row" "$(query "$S1" "SELECT count() FROM app.local_only")" "1"
 is "nothing is replicated" "$(query "$S1" "SELECT count() FROM system.replicas")" "0"
+is "the users of the cluster are in its own directory" "$(users_in "$S1" local_directory)" "analyst,loader"
+check "and log in, the one made on the other replica too" reads_as "$S1" loader loader-pass-1
+query "$S1" "DROP USER loader"
 query "$S1" "INSERT INTO app.events SELECT number + 2000000, 'standalone' FROM numbers(5)"
 query "$S1" "CREATE TABLE app.plain_again (x UInt8) ENGINE = MergeTree ORDER BY x"
 is "it takes writes and plain tables" "$(query "$S1" "SELECT count() FROM app.events")" "100020"
@@ -479,6 +498,8 @@ is "its tables are replicated again" "$(engine_of "$S1" app events),$(engine_of 
 member "$S2"
 check "a new replica is healthy" wait_healthy "$S2"
 check "and has every row, the standalone ones included" eventually 60 count_is "$S2" app.events 100020
+check "the users reach the new Keeper nodes" eventually 30 reads_as "$S2" analyst analyst-pass-1
+is "but for the one dropped while standalone" "$(users_in "$S2" replicated)" "analyst"
 
 echo "== a cluster with no data, every node started at once"
 docker ps -aq --filter "label=$LABEL" --filter "name=$PREFIX-s" | xargs -r docker rm -f >/dev/null

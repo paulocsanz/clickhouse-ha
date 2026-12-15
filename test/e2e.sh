@@ -68,6 +68,10 @@ ttl_days() { # ttl_days <container> <password> <system table>: the days of its T
 	query "$1" "$2" "SELECT extract(create_table_query, 'TTL \\w+ \\+ toIntervalDay\\((\\d+)\\)') FROM system.tables WHERE database = 'system' AND name = '$3'"
 }
 
+reads_as() { # reads_as <container> <user> <password>: the rows of app.t that user sees
+	docker exec "$1" clickhouse-client --user "$2" --password "$3" --query "SELECT count() FROM app.t" 2>/dev/null
+}
+
 fingerprint() { # fingerprint <container> <file>
 	docker exec "$1" openssl x509 -noout -fingerprint -sha256 -in "/var/lib/clickhouse/railway-tls/$2"
 }
@@ -96,6 +100,9 @@ check "an empty password is refused" bash -c "! docker exec $A clickhouse-client
 [ "$(query "$A" "$PASSWORD" "EXISTS DATABASE app")" = "1" ] && pass "CLICKHOUSE_DB is created" || fail "CLICKHOUSE_DB is created"
 query "$A" "$PASSWORD" "CREATE TABLE app.t (id UInt64) ENGINE = MergeTree ORDER BY id"
 query "$A" "$PASSWORD" "INSERT INTO app.t SELECT number FROM numbers(1000)"
+query "$A" "$PASSWORD" "CREATE USER reader IDENTIFIED BY 'reader-pass-1'; GRANT SELECT ON app.* TO reader" &&
+	pass "the configured user can make users" || fail "the configured user can make users"
+[ "$(reads_as "$A" reader reader-pass-1)" = "1000" ] && pass "and the new user reads what it was granted" || fail "and the new user reads what it was granted"
 
 echo "== logs"
 logs=$(docker logs "$A" 2>&1)
@@ -165,11 +172,13 @@ start "$PREFIX-c" "$VOLUME" -e "CLICKHOUSE_PASSWORD=$ROTATED" \
 C="$PREFIX-c"
 check "/health answers 200 after a kill -9" wait_healthy "$C"
 [ "$(query "$C" "$ROTATED" "SELECT count() FROM app.t")" = "1000" ] && pass "data survives the kill" || fail "data survives the kill"
+[ "$(reads_as "$C" reader reader-pass-1)" = "1000" ] && pass "so does the user made with SQL" || fail "so does the user made with SQL"
 [ "$(fingerprint "$C" server.crt)" = "$CERT_B" ] && pass "the server certificate is reused" || fail "the server certificate is reused"
 
 echo "== TLS off"
 docker volume create --label "$LABEL" "$PREFIX-plain" >/dev/null
-start "$PREFIX-d" "$PREFIX-plain" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_TLS_ENABLED=false
+start "$PREFIX-d" "$PREFIX-plain" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_TLS_ENABLED=false \
+	-e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0
 D="$PREFIX-d"
 check "/health answers 200" wait_healthy "$D"
 check "no TLS listener is opened" bash -c "! docker exec $D wget -qO- --no-check-certificate https://localhost:8443/ping"
@@ -203,6 +212,10 @@ query "$D" "$PASSWORD" "OPTIMIZE TABLE system.query_log FINAL"
 	pass "no log table is switched off, the heaviest five included" || fail "no log table is switched off, the heaviest five included"
 docker logs "$D" 2>&1 | grep -q 'Failed to flush system log\|"level":"error"' &&
 	fail "the server logs no error over it" || pass "the server logs no error over it"
+# The same server was started with CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0. Asked
+# last: the refusal is an error in its log.
+check "user management the operator turned off stays off" bash -c \
+	"docker exec $D clickhouse-client --user default --password $PASSWORD --query \"CREATE USER nobody IDENTIFIED BY 'nobody-pass-1'\" 2>&1 | grep -q 'Not enough privileges'"
 
 echo "== another retention on the same volume"
 docker stop -t 60 "$D" >/dev/null

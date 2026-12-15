@@ -19,6 +19,7 @@
 //!   6. Start the health server (/health, /role), 503 until the server answers.
 //!   7. Spawn the upstream entrypoint and supervise it.
 
+mod access;
 mod client;
 mod config;
 mod conversion;
@@ -118,6 +119,7 @@ async fn run_server(args: &[String]) -> Result<()> {
         // load without Keeper, so the volume goes back to standalone.
         None => {
             replication::revert_offline(&config.data_dir)?;
+            access::restore_offline(&config.data_dir)?;
         }
     }
     // After the flags of this start are written or called off: the tables
@@ -165,8 +167,13 @@ async fn run_server(args: &[String]) -> Result<()> {
     }
 
     if let (Some(replication), Some(replication_state)) = (&config.replication, replication_state) {
+        // Before anything that queries the server: it starts only once
+        // Keeper serves, however long that takes (keeper.rs).
+        keeper::wait_until_serving(&replication.keeper_hosts).await?;
         let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state);
         tokio::spawn(reconciler.run_forever());
+        let client = client::Client::new(config.http_port, &replication.user, &replication.password);
+        tokio::spawn(access::Keeper::new(client, &config.data_dir).run_forever());
     }
 
     if !unfinished.is_empty() {

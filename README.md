@@ -15,10 +15,10 @@ standalone or as a replica; a ClickHouse Keeper node; and the HAProxy edge of a 
 | `clickhouse-client` in the container | Does not trust the server certificate | Trusts the CA on the volume, so a TLS connection to the service's own domain verifies |
 | Health | none | `GET :8080/health` and `GET :8080/role` |
 | Server stops on its own | Container exits with the server's code, 0 included | Container always exits with a failure |
+| Users made with SQL | Off: `CREATE USER`, `CREATE ROLE` and `GRANT` are refused unless `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1` | On. `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0` turns it off |
 
 Everything else is upstream's entrypoint, unchanged: `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-`CLICKHOUSE_PASSWORD_FILE`, `CLICKHOUSE_DB`, `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT`, init scripts in
-`/docker-entrypoint-initdb.d`. The password is applied from the variable on every boot, so changing it takes a
+`CLICKHOUSE_PASSWORD_FILE`, `CLICKHOUSE_DB`, init scripts in `/docker-entrypoint-initdb.d`. The password is applied from the variable on every boot, so changing it takes a
 redeploy.
 
 Running another program (`docker run <image> clickhouse-client ...`, `bash`) bypasses the wrapper.
@@ -28,6 +28,7 @@ Running another program (`docker run <image> clickhouse-client ...`, `bash`) byp
 | Variable | Default | |
 |---|---|---|
 | `CLICKHOUSE_PASSWORD` | required | Or `CLICKHOUSE_PASSWORD_FILE`, or `CLICKHOUSE_SKIP_USER_SETUP=1` when users come from your own `users.d` files |
+| `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT` | `1` | Whether `CLICKHOUSE_USER` may make users and roles and grant to them with SQL. Upstream's default is `0` |
 | `CLICKHOUSE_LOG_LEVEL` | `information` | Any ClickHouse logger level; an unknown value falls back to the default |
 | `CLICKHOUSE_LOG_RETENTION_DAYS` | `7` | Days the `system.*_log` tables keep their rows; `0` leaves upstream's retention. See "System log retention" |
 | `CLICKHOUSE_TLS_ENABLED` | `true` | `false` opens no TLS listener and issues no certificate |
@@ -219,6 +220,27 @@ SELECT hostName(), count() FROM clusterAllReplicas('railway', system.query_log) 
 
 The release lines are where upstream changed (read in its source); the cluster suite checks whichever side the
 image is on.
+
+### Users and roles
+
+Upstream keeps what `CREATE USER`, `CREATE ROLE` and `GRANT` make in a directory on the volume. With two replicas,
+a user made on one could not log in on the other, and the edge sends a client to either. A replica of this image
+keeps them in Keeper (`/clickhouse/access`) instead: made on one replica, they exist on all.
+
+- What the standalone service had is moved to Keeper at the first start with replication on (`MOVE ... TO
+  replicated`), with its password, grants, roles and profiles. It takes a few seconds after the server answers.
+- One shape is not moved: a settings profile that says who it applies to (`CREATE SETTINGS PROFILE ... TO alice`),
+  because ClickHouse drops one side of that link whichever goes first. While the directory has one, nothing in it
+  moves, the log says which profile, and those users log in on the first replica only. Give the profile from the
+  user's side (`ALTER USER alice SETTINGS PROFILE 'p'`, then `ALTER SETTINGS PROFILE p TO NONE`) and they move.
+- Each replica keeps a copy of what Keeper holds on its volume (`railway-access/`). Turning replication off puts
+  the copy back in the server's own directory before it starts, so the users survive without the Keeper nodes.
+  The copy is at most 15 seconds behind.
+- The server does not start without its users: a replica waits for a Keeper node that is serving before it starts
+  the server, and says so in the log. Before, a replica restarted with Keeper down came up with its tables
+  read-only; now it waits. A server that is running stays up when Keeper goes away.
+- A user made with SQL has the `default` profile, so the refusal of plain `MergeTree` above does not reach it.
+  `CREATE USER ... SETTINGS PROFILE 'railway_replicated'` gives it the same rule.
 
 ### One CA for the cluster
 
