@@ -138,7 +138,8 @@
         "edgeHealthCheck": {
           "path": "/stats",
           "port": 8404
-        }
+        },
+        "dataNodesAllWritable": true
       },
       "haConversionConfig": {
         "description": "This will convert your ClickHouse server to a cluster: replicas that each hold all the data, ClickHouse Keeper for coordination and HAProxy in front.",

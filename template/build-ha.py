@@ -145,6 +145,9 @@ services = {
             "dataNodeRoleCheck": {"path": "/role", "port": 8080},
             "internalNodeHealthCheck": {"path": "/health", "port": 8080},
             "edgeHealthCheck": {"path": "/stats", "port": 8404},
+            # Every replica takes writes: there is no primary to show, promote
+            # or fail over to.
+            "dataNodesAllWritable": True,
         },
         haConversionConfig={
             "description": "This will convert your ClickHouse server to a cluster: replicas that each hold all the data, ClickHouse Keeper for coordination and HAProxy in front.",
