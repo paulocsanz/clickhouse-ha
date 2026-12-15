@@ -69,7 +69,7 @@ pub fn clear_pending(data_dir: &Path) -> Result<()> {
 
 /// ClickHouse's `escapeForFileName`: what is not a letter, a digit or `_`
 /// becomes `%XX`.
-fn escape_for_file_name(text: &str) -> String {
+pub(crate) fn escape_for_file_name(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => (b as char).to_string(),
@@ -125,14 +125,14 @@ fn is_declared_by_the_wrapper(data_dir: &Path, database: &str) -> bool {
         .is_ok_and(|sql| sql.lines().any(|line| line == format!("ENGINE = {}", replicated_engine(database))))
 }
 
-async fn children(client: &Client, path: &str) -> Result<BTreeSet<String>> {
+pub(crate) async fn children(client: &Client, path: &str) -> Result<BTreeSet<String>> {
     let body = client
         .query(&format!("SELECT name FROM system.zookeeper WHERE path = {} FORMAT TSVRaw", literal(path)))
         .await?;
     Ok(body.lines().map(str::to_string).collect())
 }
 
-async fn value(client: &Client, path: &str, name: &str) -> Result<String> {
+pub(crate) async fn value(client: &Client, path: &str, name: &str) -> Result<String> {
     client
         .query(&format!(
             "SELECT value FROM system.zookeeper WHERE path = {} AND name = {} FORMAT RawBLOB",
@@ -142,7 +142,7 @@ async fn value(client: &Client, path: &str, name: &str) -> Result<String> {
         .await
 }
 
-async fn create(client: &Client, nodes: &[(&str, &str, &str)]) -> Result<()> {
+pub(crate) async fn create(client: &Client, nodes: &[(&str, &str, &str)]) -> Result<()> {
     let rows: Vec<String> = nodes
         .iter()
         .map(|(path, name, value)| format!("({}, {}, {})", literal(name), literal(path), literal(value)))

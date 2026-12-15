@@ -133,6 +133,7 @@ async fn run_server(args: &[String]) -> Result<()> {
         // load without Keeper, so the volume goes back to standalone.
         None => {
             replication::revert_offline(&config.data_dir)?;
+            access::forget_moved(&config.data_dir)?;
             access::restore_offline(&config.data_dir)?;
             registration::clear_pending(&config.data_dir)?;
         }
@@ -197,11 +198,14 @@ async fn run_server(args: &[String]) -> Result<()> {
             data_dir: config.data_dir.clone(),
             converting: converting.clone(),
             restart: restart.clone(),
+            moves_access: !access::moved_by_statement(release),
         });
         let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state.clone(), by_hand);
         tokio::spawn(reconciler.run_forever());
         let client = client::Client::new(config.http_port, &replication.user, &replication.password);
-        tokio::spawn(access::Keeper::new(client, &config.data_dir).run_forever());
+        tokio::spawn(
+            access::Keeper::new(client, &config.data_dir, access::moved_by_statement(release)).run_forever(),
+        );
     }
 
     if !unfinished.is_empty() {
@@ -212,6 +216,10 @@ async fn run_server(args: &[String]) -> Result<()> {
 
     let mut signals = process_manager::Signals::new()?;
     loop {
+        if config.replication.is_some() {
+            // What the start before this one wrote to Keeper by hand.
+            access::drop_moved(&config.data_dir)?;
+        }
         let child = process_manager::spawn_server(args, config.replication.is_some())?;
         if let Some(pid) = child.id() {
             state.child_pid.store(pid as i32, Ordering::Relaxed);

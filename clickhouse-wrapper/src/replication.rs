@@ -571,6 +571,9 @@ pub struct ByHand {
     pub converting: Arc<AtomicBool>,
     /// Asks for the server to be stopped and started again.
     pub restart: Arc<Notify>,
+    /// True on a server with no `MOVE` for users and roles (before 23.8):
+    /// the start that registers the databases moves them too (access.rs).
+    pub moves_access: bool,
 }
 
 pub struct Reconciler {
@@ -732,6 +735,13 @@ impl Reconciler {
             bail!("tables are still converting");
         }
         if registration::is_pending(&by_hand.data_dir) {
+            if by_hand.moves_access {
+                // Before the databases: a failure here is tried again at the
+                // next pass, while this start can still write to Keeper.
+                crate::access::move_by_hand(&self.client, &by_hand.data_dir)
+                    .await
+                    .context("cannot move the users and roles of the volume to Keeper")?;
+            }
             for database in databases {
                 info!(database, "registering the database in Keeper");
                 registration::register(&self.client, &by_hand.data_dir, database, &self.config.interserver_host)
