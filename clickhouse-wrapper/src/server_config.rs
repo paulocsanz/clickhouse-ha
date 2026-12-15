@@ -294,13 +294,22 @@ fn render_clusters(own_host: &str, between: &BetweenReplicas) -> String {
 /// database's tables on a new replica under the default profile, and with the
 /// restriction there one existing `Log` table would stop that replica from
 /// ever getting the others.
-pub fn render_replication_profile(user: &str) -> String {
+///
+/// `experimental_database`: before 24.4 a `Replicated` database is created
+/// only with `allow_experimental_database_replicated` on.
+pub fn render_replication_profile(user: &str, experimental_database: bool) -> String {
+    let experimental = if experimental_database {
+        "            <allow_experimental_database_replicated>1</allow_experimental_database_replicated>\n"
+    } else {
+        ""
+    };
     format!(
         "<clickhouse>\n\
          \x20   <profiles>\n\
          \x20       <{PROFILE}>\n\
          \x20           <profile>default</profile>\n\
          \x20           <database_replicated_allow_only_replicated_engine>1</database_replicated_allow_only_replicated_engine>\n\
+         {experimental}\
          \x20       </{PROFILE}>\n\
          \x20   </profiles>\n\
          \x20   <users>\n\
@@ -352,7 +361,8 @@ pub fn write(config: &Config, tls: Option<&TlsFiles>, release: Option<(u32, u32)
     if let Some(replication) = &config.replication {
         // The user name becomes an XML element: only a plain one is written.
         if crate::replication::is_plain_name(&replication.user) {
-            write_to(Path::new(USERS_D), &render_replication_profile(&replication.user))?;
+            let experimental_database = release.is_some_and(|release| release < (24, 4));
+            write_to(Path::new(USERS_D), &render_replication_profile(&replication.user, experimental_database))?;
         }
     }
     if let Some(tls) = tls {
@@ -547,9 +557,16 @@ mod tests {
 
     #[test]
     fn the_configured_user_gets_the_restricting_profile() {
-        let xml = render_replication_profile("default");
+        let xml = render_replication_profile("default", false);
         assert!(xml.contains("<railway_replicated>\n            <profile>default</profile>"));
         assert!(xml.contains("<default>\n            <profile>railway_replicated</profile>"));
+        assert!(!xml.contains("experimental"));
+        // Before 24.4 the database engine itself is behind a setting.
+        let old = render_replication_profile("default", true);
+        assert!(old.contains(
+            "</database_replicated_allow_only_replicated_engine>\n            \
+             <allow_experimental_database_replicated>1</allow_experimental_database_replicated>\n        </railway_replicated>"
+        ));
     }
 
     #[test]
