@@ -187,9 +187,8 @@ query "$D" "$PASSWORD" "INSERT INTO system.query_log (event_date, event_time, qu
 query "$D" "$PASSWORD" "OPTIMIZE TABLE system.query_log FINAL"
 [ "$(query "$D" "$PASSWORD" "SELECT arrayStringConcat(groupArray(query), ',') FROM system.query_log WHERE query IN ('e2e-old', 'e2e-recent')")" = "e2e-recent" ] &&
 	pass "a row older than the retention is gone, a newer one stays" || fail "a row older than the retention is gone, a newer one stays"
-[ "$(query "$D" "$PASSWORD" "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.tables WHERE database = 'system' AND name IN ('text_log', 'trace_log', 'processors_profile_log', 'metric_log', 'asynchronous_metric_log') ORDER BY name)")" = "asynchronous_metric_log,metric_log" ] &&
-	pass "the console's copy and the profiler's tables are not written, the metric tables are" ||
-	fail "the console's copy and the profiler's tables are not written, the metric tables are"
+[ "$(query "$D" "$PASSWORD" "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('text_log', 'trace_log', 'processors_profile_log', 'metric_log', 'asynchronous_metric_log')")" = "5" ] &&
+	pass "no log table is switched off, the heaviest five included" || fail "no log table is switched off, the heaviest five included"
 docker logs "$D" 2>&1 | grep -q 'Failed to flush system log\|"level":"error"' &&
 	fail "the server logs no error over it" || pass "the server logs no error over it"
 
@@ -225,7 +224,7 @@ output=$(docker run --rm --label "$LABEL" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e 
 echo "== the operator's own XML"
 docker volume create --label "$LABEL" "$PREFIX-extra" >/dev/null
 start "$PREFIX-e" "$PREFIX-extra" -e "CLICKHOUSE_PASSWORD=$PASSWORD" \
-	-e 'CLICKHOUSE_EXTRA_CONFIG_XML=<clickhouse><max_table_size_to_drop>12345</max_table_size_to_drop><logger><console>0</console></logger><error_log remove="remove"/><trace_log><ttl>event_date + INTERVAL 1 DAY DELETE</ttl></trace_log><query_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_log><part_log replace="replace"><engine>ENGINE = MergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (event_date, event_time)</engine></part_log></clickhouse>' \
+	-e 'CLICKHOUSE_EXTRA_CONFIG_XML=<clickhouse><max_table_size_to_drop>12345</max_table_size_to_drop><logger><console>0</console></logger><trace_log remove="remove"/><query_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_log><part_log replace="replace"><engine>ENGINE = MergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (event_date, event_time)</engine></part_log></clickhouse>' \
 	-e 'CLICKHOUSE_EXTRA_USERS_XML=<clickhouse><profiles><default><max_threads>3</max_threads></default></profiles></clickhouse>'
 E="$PREFIX-e"
 check "/health answers 200" wait_healthy "$E"
@@ -239,13 +238,11 @@ grep -q '"logger":"Application","message":"Starting ClickHouse' <<<"$extra_logs"
 	fail "what the wrapper sets wins over it (logs stay on the console)"
 query "$E" "$PASSWORD" "SYSTEM FLUSH LOGS"
 [ "$(ttl_days "$E" "$PASSWORD" query_log)" = "30" ] && [ -z "$(ttl_days "$E" "$PASSWORD" part_log)" ] &&
-	[ "$(query "$E" "$PASSWORD" "EXISTS TABLE system.part_log")$(query "$E" "$PASSWORD" "EXISTS TABLE system.error_log")" = "10" ] &&
+	[ "$(query "$E" "$PASSWORD" "EXISTS TABLE system.part_log")$(query "$E" "$PASSWORD" "EXISTS TABLE system.trace_log")" = "10" ] &&
 	pass "a log table it names is its own: its TTL, its engine, its removal" ||
 	fail "a log table it names is its own: its TTL, its engine, its removal"
-[ "$(ttl_days "$E" "$PASSWORD" trace_log)" = "1" ] &&
-	pass "naming a table that is off by default brings it back" || fail "naming a table that is off by default brings it back"
-[ "$(ttl_days "$E" "$PASSWORD" metric_log)" = "7" ] && [ "$(query "$E" "$PASSWORD" "EXISTS TABLE system.text_log")" = "0" ] &&
-	pass "the log tables it does not name keep the defaults" || fail "the log tables it does not name keep the defaults"
+[ "$(ttl_days "$E" "$PASSWORD" metric_log)" = "7" ] && [ "$(ttl_days "$E" "$PASSWORD" text_log)" = "7" ] &&
+	pass "the log tables it does not name keep the retention" || fail "the log tables it does not name keep the retention"
 
 echo
 if [ "$FAILURES" -eq 0 ]; then

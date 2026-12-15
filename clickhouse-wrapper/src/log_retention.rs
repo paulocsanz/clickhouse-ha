@@ -7,12 +7,8 @@
 //! upstream's `config.xml` declares. `0` writes nothing: upstream's own
 //! retention applies.
 //!
-//! - **Three tables are switched off** (`OFF_BY_DEFAULT`): `text_log`, a copy
-//!   of the server log the container already prints, and the profiler's two,
-//!   `trace_log` and `processors_profile_log`. Under a light steady load (one
-//!   insert and one query every 1.3 s) the log tables grew by about 530 MB a
-//!   day, and these three were 60% of it. The metric tables stay: the
-//!   server's built-in dashboard reads them.
+//! - **No table is switched off.** Every table upstream writes is still
+//!   written; only how long its rows stay changes.
 //! - **Never longer than upstream's.** A table upstream already keeps for
 //!   fewer days than the variable says keeps upstream's number.
 //! - **Only the tables upstream declares.** A `<ttl>` for a table upstream
@@ -23,9 +19,9 @@
 //!   written only when queries carry a trace context.
 //! - **The operator's XML wins.** The file's name sorts before `extra.xml`,
 //!   so `CLICKHOUSE_EXTRA_CONFIG_XML` merges after it. A table that XML names
-//!   is left out of this file altogether, which also switches it back on:
-//!   the operator's `<engine>` merged with a `<ttl>` from here is a
-//!   configuration the server refuses to start on.
+//!   is left out of this file altogether: the operator's `<engine>` merged
+//!   with a `<ttl>` from here is a configuration the server refuses to start
+//!   on.
 //! - **A changed retention starts a new table.** The server compares the
 //!   table on disk with its configuration, renames one that differs to
 //!   `<name>_0`, `_1`, ... and creates a new one. A renamed table keeps the
@@ -41,17 +37,6 @@ use std::path::Path;
 pub const DROP_IN_NAME: &str = "defaults.xml";
 pub const DEFAULT_DAYS: u32 = 7;
 pub const UPSTREAM_CONFIG: &str = "/etc/clickhouse-server/config.xml";
-/// Not written unless the operator's XML names them.
-pub const OFF_BY_DEFAULT: &[&str] = &["text_log", "trace_log", "processors_profile_log"];
-
-/// What the drop-in says about one table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rule {
-    /// Rows are kept this many days.
-    Days(u32),
-    /// The table is not written.
-    Off,
-}
 
 /// `CLICKHOUSE_LOG_RETENTION_DAYS`: `None` is `0`, upstream's own retention.
 /// A value that is not a number of days stops the boot: guessing one would
@@ -150,40 +135,27 @@ pub fn declared_log_tables(xml: &str) -> Vec<LogTable> {
     tables
 }
 
-pub fn render(tables: &[(String, Rule)]) -> String {
+pub fn render(tables: &[(String, u32)]) -> String {
     let mut xml = String::from("<clickhouse>\n");
-    for (table, rule) in tables {
-        match rule {
-            Rule::Off => xml.push_str(&format!("    <{table} remove=\"remove\"/>\n")),
-            Rule::Days(days) => xml.push_str(&format!(
-                "    <{table}>\n\
-                 \x20       <ttl>event_date + INTERVAL {days} DAY DELETE</ttl>\n\
-                 \x20   </{table}>\n"
-            )),
-        }
+    for (table, days) in tables {
+        xml.push_str(&format!(
+            "    <{table}>\n\
+             \x20       <ttl>event_date + INTERVAL {days} DAY DELETE</ttl>\n\
+             \x20   </{table}>\n"
+        ));
     }
     xml.push_str("</clickhouse>\n");
     xml
 }
 
-/// The tables the drop-in covers, each with its rule: upstream's, less the
-/// ones the operator's XML names and the ones that stay on with an engine of
-/// their own.
-pub fn covered(upstream: &str, operator: Option<&str>, days: u32) -> Vec<(String, Rule)> {
+/// The tables the drop-in covers, each with its days: upstream's, less the
+/// ones with an engine of their own and the ones the operator's XML names.
+pub fn covered(upstream: &str, operator: Option<&str>, days: u32) -> Vec<(String, u32)> {
     let theirs = operator.map(declared_log_tables).unwrap_or_default();
     declared_log_tables(upstream)
         .into_iter()
-        .filter(|table| !theirs.iter().any(|t| t.name == table.name))
-        .filter_map(|table| {
-            if OFF_BY_DEFAULT.contains(&table.name.as_str()) {
-                Some((table.name, Rule::Off))
-            } else if table.own_engine {
-                None
-            } else {
-                let days = table.ttl_days.map_or(days, |upstream| upstream.min(days));
-                Some((table.name, Rule::Days(days)))
-            }
-        })
+        .filter(|table| !table.own_engine && !theirs.iter().any(|t| t.name == table.name))
+        .map(|table| (table.name, table.ttl_days.map_or(days, |upstream| upstream.min(days))))
         .collect()
 }
 
@@ -246,7 +218,7 @@ mod tests {
         \x20   <storage><nested_log><engine>x</engine></nested_log></storage>\n\
         </clickhouse>\n";
 
-    fn names(tables: &[(String, Rule)]) -> Vec<String> {
+    fn names(tables: &[(String, u32)]) -> Vec<String> {
         tables.iter().map(|(table, _)| table.clone()).collect()
     }
 
@@ -295,33 +267,33 @@ mod tests {
         assert_eq!(interval_days("event_date + interval 3 day"), Some(3));
         assert_eq!(interval_days("event_date + INTERVAL 2 WEEK"), None);
         assert_eq!(interval_days("event_date + toIntervalDay(3)"), None);
-        // query_log's own TTL is commented out, the other's is 3 days.
-        let upstream = UPSTREAM.replace("trace_log", "insert_log");
-        let rules = |days| {
-            covered(&upstream, None, days)
+        // query_log's own TTL is commented out, trace_log's is 3 days and
+        // processors_profile_log's 30.
+        let days_of = |days| {
+            covered(UPSTREAM, None, days)
                 .into_iter()
-                .filter(|(table, _)| table == "query_log" || table == "insert_log")
-                .map(|(_, rule)| rule)
+                .filter(|(table, _)| table != "empty_log" && table != "text_log")
                 .collect::<Vec<_>>()
         };
-        assert_eq!(rules(7), [Rule::Days(7), Rule::Days(3)]);
-        assert_eq!(rules(2), [Rule::Days(2), Rule::Days(2)]);
+        let row = |query, trace, profile| {
+            vec![
+                ("query_log".to_string(), query),
+                ("trace_log".to_string(), trace),
+                ("processors_profile_log".to_string(), profile),
+            ]
+        };
+        assert_eq!(days_of(7), row(7, 3, 7));
+        assert_eq!(days_of(2), row(2, 2, 2));
+        assert_eq!(days_of(90), row(90, 3, 30));
     }
 
     #[test]
-    fn the_console_copy_and_the_profiler_tables_are_off_unless_the_operator_names_them() {
-        let rule = |operator: Option<&str>, table: &str| {
-            covered(UPSTREAM, operator, 7)
-                .into_iter()
-                .find(|(name, _)| name == table)
-                .map(|(_, rule)| rule)
-        };
-        for table in OFF_BY_DEFAULT {
-            assert_eq!(rule(None, table), Some(Rule::Off), "{table}");
+    fn no_table_upstream_writes_is_switched_off() {
+        let xml = render(&covered(UPSTREAM, None, 7));
+        assert!(!xml.contains("remove"));
+        for table in ["query_log", "trace_log", "empty_log", "processors_profile_log", "text_log"] {
+            assert!(xml.contains(&format!("<{table}>\n        <ttl>")), "{table}");
         }
-        let operator = "<clickhouse><trace_log><ttl>event_date + INTERVAL 1 DAY</ttl></trace_log></clickhouse>";
-        assert_eq!(rule(Some(operator), "trace_log"), None);
-        assert_eq!(rule(Some(operator), "text_log"), Some(Rule::Off));
     }
 
     #[test]
@@ -342,19 +314,14 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_table_gets_a_ttl_of_its_days_and_one_that_is_off_is_removed() {
-        let xml = render(&[
-            ("query_log".to_string(), Rule::Days(14)),
-            ("text_log".to_string(), Rule::Off),
-            ("part_log".to_string(), Rule::Days(3)),
-        ]);
+    fn every_covered_table_gets_a_ttl_of_its_days() {
+        let xml = render(&[("query_log".to_string(), 14), ("part_log".to_string(), 3)]);
         assert_eq!(
             xml,
             "<clickhouse>\n\
              \x20   <query_log>\n\
              \x20       <ttl>event_date + INTERVAL 14 DAY DELETE</ttl>\n\
              \x20   </query_log>\n\
-             \x20   <text_log remove=\"remove\"/>\n\
              \x20   <part_log>\n\
              \x20       <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>\n\
              \x20   </part_log>\n\
@@ -376,8 +343,8 @@ mod tests {
 
         write(&config_d, Some(7), &upstream, None).unwrap();
         let xml = std::fs::read_to_string(&drop_in).unwrap();
-        assert_eq!(xml.matches("<ttl>event_date + INTERVAL 7 DAY DELETE</ttl>").count(), 2);
-        assert_eq!(xml.matches("remove=\"remove\"").count(), 3);
+        assert_eq!(xml.matches("<ttl>event_date + INTERVAL 7 DAY DELETE</ttl>").count(), 4);
+        assert_eq!(xml.matches("<ttl>event_date + INTERVAL 3 DAY DELETE</ttl>").count(), 1);
 
         write(&config_d, None, &upstream, None).unwrap();
         assert!(!drop_in.exists());

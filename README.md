@@ -29,7 +29,7 @@ Running another program (`docker run <image> clickhouse-client ...`, `bash`) byp
 |---|---|---|
 | `CLICKHOUSE_PASSWORD` | required | Or `CLICKHOUSE_PASSWORD_FILE`, or `CLICKHOUSE_SKIP_USER_SETUP=1` when users come from your own `users.d` files |
 | `CLICKHOUSE_LOG_LEVEL` | `information` | Any ClickHouse logger level; an unknown value falls back to the default |
-| `CLICKHOUSE_LOG_RETENTION_DAYS` | `7` | Days the `system.*_log` tables keep their rows; `0` leaves the tables as upstream has them. See "System log retention" |
+| `CLICKHOUSE_LOG_RETENTION_DAYS` | `7` | Days the `system.*_log` tables keep their rows; `0` leaves upstream's retention. See "System log retention" |
 | `CLICKHOUSE_TLS_ENABLED` | `true` | `false` opens no TLS listener and issues no certificate |
 | `SSL_CERT_DAYS` | `820` | Validity of the server certificate |
 | `CLICKHOUSE_SHUTDOWN_TIMEOUT` | `60` | Seconds the server gets after SIGTERM before it is killed |
@@ -46,34 +46,52 @@ own, so what the wrapper sets (logger, listeners, TLS, replication) wins where t
 
 ClickHouse records its own activity in tables (`system.query_log`, `metric_log`, `text_log`, `trace_log` and about
 twenty more). Upstream gives a retention to a few of them and keeps the others for the life of the volume, so they
-grow on a server nobody queries. This image gives them a TTL of `CLICKHOUSE_LOG_RETENTION_DAYS` days, 7 unless set,
-and does not write three of them.
+grow on a server nobody queries. This image gives every one of them a TTL of `CLICKHOUSE_LOG_RETENTION_DAYS` days,
+7 unless set. No table is switched off: only how long its rows stay changes.
 
-- Not written: `text_log`, a copy of the server log this image already prints on the console, and the profiler's
-  `trace_log` and `processors_profile_log`. The metric tables stay, as the server's built-in dashboard
-  (`/dashboard`) reads them.
 - A table upstream already keeps for fewer days keeps upstream's number (`asynchronous_insert_log`, 3 days).
 - `opentelemetry_span_log` gets none: upstream defines it by its engine and it has no `event_date`. It is written
   only when queries carry a trace context.
-- `0` writes nothing and the tables are upstream's, the three above included. A value that is not a whole number of
-  days stops the boot.
+- `0` writes nothing and the tables are upstream's. A value that is not a whole number of days stops the boot.
 - Your own XML wins. A log table `CLICKHOUSE_EXTRA_CONFIG_XML` names is left to you entirely: its TTL, its engine
   (with `replace="replace"`, as upstream's `partition_by` cannot stay next to an `<engine>`), or its removal
-  (`<metric_log remove="remove"/>`). Naming one of the three brings it back:
-  `<clickhouse><trace_log><ttl>event_date + INTERVAL 1 DAY DELETE</ttl></trace_log></clickhouse>`.
+  (`<trace_log remove="remove"/>`). The XML the community ClickHouse template ships in this variable works here
+  unchanged and gives the same tables: see "Fewer tables" below.
 - Changing the number starts new tables. The server renames a log table that no longer matches its configuration to
   `<name>_0`, `_1`, ... and creates a new one. The renamed table keeps the retention it was created with and
   empties on its own.
-- A volume first started on an image from before this retention has such `_0` tables with no TTL, and the
-  `text_log` and `trace_log` it wrote until then: they keep their rows until dropped. List the renamed ones with
+- A volume first started on an image from before this retention has such `_0` tables with no TTL: they keep their
+  rows until dropped. List them with
   `SELECT name FROM system.tables WHERE database = 'system' AND match(name, '_log_\\d+$')` and `DROP TABLE` what you
   do not need.
 
 Measured on 26.8 over 20 minutes of a light steady load (100 rows inserted and one aggregate query every 1.3 s),
-each table merged to one part before reading its size: upstream's configuration wrote 7.4 MB, about 530 MB a day
-and kept for good; with the defaults above the same load wrote 2.2 MB, about 160 MB a day and kept for 7. Both
-day figures are upper bounds: a part of 20 minutes compresses worse than a part of a day (`metric_log` took 0.9 MB
-of the 2.2 MB; a day of it built by repeating those rows took 9 MB, not 65).
+each table merged to one part before reading its size: the log tables took 7.4 MB, about 530 MB a day. Upstream
+keeps that for good; here it stops growing after 7 days. The day figure is an upper bound: a part of 20 minutes
+compresses worse than a part of a day (`metric_log` took 0.9 MB of the 7.4 MB; a day of it built by repeating those
+rows took 9 MB, not 65).
+
+### Fewer tables
+
+Five tables were 85% of that: `text_log` (43%), `metric_log` (13%), `processors_profile_log` and `trace_log` (12%
+each) and `asynchronous_metric_log` (5%). The image writes them all, as upstream does, because each has a reader: the
+server's `/dashboard` reads the two metric tables, the profiler writes `trace_log` and `processors_profile_log`.
+On a small volume, switch off the ones you do not read:
+
+```xml
+<clickhouse>
+  <text_log remove="remove"/>
+  <trace_log remove="remove"/>
+  <processors_profile_log remove="remove"/>
+  <metric_log remove="remove"/>
+  <asynchronous_metric_log remove="remove"/>
+</clickhouse>
+```
+
+in `CLICKHOUSE_EXTRA_CONFIG_XML`. With those five off the same load wrote 1.1 MB in 20 minutes (from the per-table
+sizes above, not a run of its own). The XML the community ClickHouse template ships in the same variable (eleven
+tables removed, a TTL on `query_log`, `part_log` and `error_log`) was run unchanged on this image and on upstream
+with that template's start command: the same eleven log tables exist on both, with the same TTL on its three.
 
 ## TLS
 
