@@ -171,17 +171,13 @@ services = {
                 "options": [1, 2],
                 "defaultValue": 2,
             },
-            # 25.8 is the first release with SYSTEM RESTORE DATABASE REPLICA,
+            # 24.2 is the first release with the convert_to_replicated flag,
             # which the conversion relies on. The image build checks the same.
-            "supportedImageMajorVersions": [25, 26],
-            "minimumImageMinorVersion": "25.8",
+            # Every node runs the image of the minor the standalone server
+            # ran: the conversion never changes the version.
+            "supportedImageMajorVersions": [24, 25, 26],
+            "minimumImageMinorVersion": "24.2",
             "pinToMinorVersion": True,
-            # A 25.1 to 25.7 server converts too: every node starts on the
-            # 25.8 image, which opens the older data directory. There is no
-            # way back to the old minor. The conversion never crosses a
-            # major: a 23.x or 24.x server is refused, and its owner moves
-            # it to 25.8 or later first.
-            "upgradableImageMajorVersions": [25],
             # HAProxy serves the HTTP interface here, so a Railway domain on
             # the database moves to it at conversion.
             "edgeHttpPort": 8123,

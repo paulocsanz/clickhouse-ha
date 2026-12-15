@@ -68,6 +68,12 @@ ttl_days() { # ttl_days <container> <password> <system table>: the days of its T
 	query "$1" "$2" "SELECT extract(create_table_query, 'TTL \\w+ \\+ toIntervalDay\\((\\d+)\\)') FROM system.tables WHERE database = 'system' AND name = '$3'"
 }
 
+# The log tables upstream writes differ by release: text_log from 24.8 (before,
+# it ships commented out), error_log from 24.7 (the release that added it).
+release() { # release <container> <password>: 2508 for 25.8.33.6
+	query "$1" "$2" "SELECT toUInt32(splitByChar('.', version())[1]) * 100 + toUInt32(splitByChar('.', version())[2])"
+}
+
 reads_as() { # reads_as <container> <user> <password>: the rows of app.t that user sees
 	docker exec "$1" clickhouse-client --user "$2" --password "$3" --query "SELECT count() FROM app.t" 2>/dev/null
 }
@@ -100,7 +106,8 @@ check "an empty password is refused" bash -c "! docker exec $A clickhouse-client
 [ "$(query "$A" "$PASSWORD" "EXISTS DATABASE app")" = "1" ] && pass "CLICKHOUSE_DB is created" || fail "CLICKHOUSE_DB is created"
 query "$A" "$PASSWORD" "CREATE TABLE app.t (id UInt64) ENGINE = MergeTree ORDER BY id"
 query "$A" "$PASSWORD" "INSERT INTO app.t SELECT number FROM numbers(1000)"
-query "$A" "$PASSWORD" "CREATE USER reader IDENTIFIED BY 'reader-pass-1'; GRANT SELECT ON app.* TO reader" &&
+query "$A" "$PASSWORD" "CREATE USER reader IDENTIFIED BY 'reader-pass-1'" &&
+	query "$A" "$PASSWORD" "GRANT SELECT ON app.* TO reader" &&
 	pass "the configured user can make users" || fail "the configured user can make users"
 [ "$(reads_as "$A" reader reader-pass-1)" = "1000" ] && pass "and the new user reads what it was granted" || fail "and the new user reads what it was granted"
 
@@ -208,9 +215,13 @@ query "$D" "$PASSWORD" "INSERT INTO system.query_log (event_date, event_time, qu
 query "$D" "$PASSWORD" "OPTIMIZE TABLE system.query_log FINAL"
 [ "$(query "$D" "$PASSWORD" "SELECT arrayStringConcat(groupArray(query), ',') FROM system.query_log WHERE query IN ('e2e-old', 'e2e-recent')")" = "e2e-recent" ] &&
 	pass "a row older than the retention is gone, a newer one stays" || fail "a row older than the retention is gone, a newer one stays"
-[ "$(query "$D" "$PASSWORD" "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('text_log', 'trace_log', 'processors_profile_log', 'metric_log', 'asynchronous_metric_log')")" = "5" ] &&
-	pass "no log table is switched off, the heaviest five included" || fail "no log table is switched off, the heaviest five included"
-docker logs "$D" 2>&1 | grep -q 'Failed to flush system log\|"level":"error"' &&
+HEAVIEST=5
+[ "$(release "$D" "$PASSWORD")" -lt 2408 ] && HEAVIEST=4
+[ "$(query "$D" "$PASSWORD" "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('text_log', 'trace_log', 'processors_profile_log', 'metric_log', 'asynchronous_metric_log')")" = "$HEAVIEST" ] &&
+	pass "no log table is switched off, the heaviest $HEAVIEST upstream writes included" ||
+	fail "no log table is switched off, the heaviest $HEAVIEST upstream writes included"
+# 24.2 to 24.4 log one error of their own at every start, about cgroups.
+docker logs "$D" 2>&1 | grep 'Failed to flush system log\|"level":"error"' | grep -vq 'cgroup memory observer' &&
 	fail "the server logs no error over it" || pass "the server logs no error over it"
 # The same server was started with CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0. Asked
 # last: the refusal is an error in its log.
@@ -237,10 +248,12 @@ G="$PREFIX-g"
 check "/health answers 200 with the retention off" wait_healthy "$G"
 query "$G" "$PASSWORD" "SYSTEM FLUSH LOGS"
 check "no drop-in is written" bash -c "! docker exec $G test -e /etc/clickhouse-server/config.d/defaults.xml"
-[ -z "$(ttl_days "$G" "$PASSWORD" query_log)" ] && [ "$(ttl_days "$G" "$PASSWORD" processors_profile_log)" = "30" ] &&
-	[ "$(query "$G" "$PASSWORD" "EXISTS TABLE system.text_log")" = "1" ] &&
-	pass "the tables are upstream's: query_log kept forever, processors_profile_log 30 days, text_log written" ||
-	fail "the tables are upstream's: query_log kept forever, processors_profile_log 30 days, text_log written"
+# Upstream's own configuration keeps processors_profile_log 30 days from 25.x; before, for ever.
+UPSTREAM_DAYS=$(docker exec "$G" sed -n '/<processors_profile_log>/,/<\/processors_profile_log>/s/.*<ttl>.*INTERVAL \([0-9]*\) DAY.*/\1/p' /etc/clickhouse-server/config.xml)
+[ -z "$(ttl_days "$G" "$PASSWORD" query_log)" ] && [ "$(ttl_days "$G" "$PASSWORD" processors_profile_log)" = "$UPSTREAM_DAYS" ] &&
+	{ [ "$(release "$G" "$PASSWORD")" -lt 2408 ] || [ "$(query "$G" "$PASSWORD" "EXISTS TABLE system.text_log")" = "1" ]; } &&
+	pass "the tables are upstream's: query_log kept forever, processors_profile_log as upstream ships it (${UPSTREAM_DAYS:-no} days), text_log written from 24.8" ||
+	fail "the tables are upstream's: query_log kept forever, processors_profile_log as upstream ships it (${UPSTREAM_DAYS:-no} days), text_log written from 24.8"
 output=$(docker run --rm --label "$LABEL" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_LOG_RETENTION_DAYS=7d "$IMAGE" 2>&1) && status=0 || status=$?
 [ "$status" -ne 0 ] && grep -q "CLICKHOUSE_LOG_RETENTION_DAYS must be a whole number of days" <<<"$output" &&
 	pass "a retention that is not a number of days stops the boot and says so" ||
@@ -266,7 +279,8 @@ query "$E" "$PASSWORD" "SYSTEM FLUSH LOGS"
 	[ "$(query "$E" "$PASSWORD" "EXISTS TABLE system.part_log")$(query "$E" "$PASSWORD" "EXISTS TABLE system.trace_log")" = "10" ] &&
 	pass "a log table it names is its own: its TTL, its engine, its removal" ||
 	fail "a log table it names is its own: its TTL, its engine, its removal"
-[ "$(ttl_days "$E" "$PASSWORD" metric_log)" = "7" ] && [ "$(ttl_days "$E" "$PASSWORD" text_log)" = "7" ] &&
+[ "$(ttl_days "$E" "$PASSWORD" metric_log)" = "7" ] &&
+	{ [ "$(release "$E" "$PASSWORD")" -lt 2408 ] || [ "$(ttl_days "$E" "$PASSWORD" text_log)" = "7" ]; } &&
 	pass "the log tables it does not name keep the retention" || fail "the log tables it does not name keep the retention"
 
 echo "== the templates' own variables"
@@ -296,7 +310,9 @@ for template in clickhouse clickhouse-ha; do
 	[ "$(query "$T" "$PASSWORD" "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('trace_log', 'text_log', 'metric_log', 'asynchronous_metric_log', 'processors_profile_log', 'query_metric_log', 'query_thread_log', 'query_views_log', 'asynchronous_insert_log', 'opentelemetry_span_log', 'background_schedule_pool_log')")" = "0" ] &&
 		pass "$template.json: the eleven high-volume log tables are not written" ||
 		fail "$template.json: the eleven high-volume log tables are not written"
-	[ "$(ttl_days "$T" "$PASSWORD" query_log)$(ttl_days "$T" "$PASSWORD" part_log)$(ttl_days "$T" "$PASSWORD" error_log)" = "777" ] &&
+	KEPT=777
+	[ "$(release "$T" "$PASSWORD")" -lt 2407 ] && KEPT=77
+	[ "$(ttl_days "$T" "$PASSWORD" query_log)$(ttl_days "$T" "$PASSWORD" part_log)$(ttl_days "$T" "$PASSWORD" error_log)" = "$KEPT" ] &&
 		[ "$(ttl_days "$T" "$PASSWORD" backup_log)" = "7" ] &&
 		pass "$template.json: the tables it keeps, named in the XML or not, hold the days" ||
 		fail "$template.json: the tables it keeps, named in the XML or not, hold the days"

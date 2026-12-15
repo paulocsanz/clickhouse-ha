@@ -14,10 +14,11 @@
 //! **Once the server answers** (`Reconciler`), through queries:
 //!
 //! - A local replicated database that Keeper does not know is registered
-//!   there (`SYSTEM RESTORE DATABASE REPLICA`). Only the node without
-//!   `CLICKHOUSE_REPLICA_JOIN_ONLY` does this: an empty replica that boots
-//!   first must not claim a database the root is about to register with its
-//!   tables.
+//!   there: by the server from 25.8 (`SYSTEM RESTORE DATABASE REPLICA`), by
+//!   the wrapper before, which then starts the server again
+//!   (registration.rs). Only the node without `CLICKHOUSE_REPLICA_JOIN_ONLY`
+//!   does this: an empty replica that boots first must not claim a database
+//!   the root is about to register with its tables.
 //! - A database Keeper knows and this node lacks is created here; its tables
 //!   and their rows follow from the other replicas.
 //!
@@ -37,13 +38,15 @@
 use crate::client::Client;
 use crate::config::ReplicationConfig;
 use crate::conversion::{self, CONVERT_FLAG};
+use crate::registration;
 use crate::server_config::KEEPER_DATABASES;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 const SYSTEM_DATABASES: &[&str] = &["system", "information_schema", "INFORMATION_SCHEMA"];
@@ -62,7 +65,7 @@ pub fn replicated_engine(database: &str) -> String {
 
 /// The UUID in the first line of a table's metadata file
 /// (`ATTACH TABLE _ UUID '<uuid>'`).
-fn table_uuid(metadata: &str) -> Option<&str> {
+pub fn table_uuid(metadata: &str) -> Option<&str> {
     let first = metadata.lines().next()?;
     let rest = first.split_once("UUID '")?.1;
     let uuid = rest.split_once('\'')?.0;
@@ -82,7 +85,7 @@ fn is_materialized_view(metadata: &str) -> bool {
     metadata.starts_with("ATTACH MATERIALIZED VIEW")
 }
 
-fn needs_table_conversion(metadata: &str) -> bool {
+pub fn needs_table_conversion(metadata: &str) -> bool {
     !is_materialized_view(metadata)
         && engine(metadata).is_some_and(|e| e.ends_with("MergeTree") && !e.starts_with("Replicated"))
 }
@@ -376,10 +379,16 @@ pub struct ReplicationState {
     pub has_tables: AtomicBool,
     /// No table is further behind than the configured delay.
     pub caught_up: AtomicBool,
+    /// The server is about to be stopped and started again, or is being: what
+    /// it answers until then is not what it will hold.
+    pub restarting: AtomicBool,
 }
 
 impl ReplicationState {
     pub fn ready(&self) -> std::result::Result<(), &'static str> {
+        if self.restarting.load(Ordering::Relaxed) {
+            return Err("registering the databases");
+        }
         if !self.joined.load(Ordering::Relaxed) {
             return Err("joining the cluster");
         }
@@ -472,18 +481,36 @@ fn lag_reason(tables: u64, databases: u64) -> Option<String> {
     }
 }
 
+/// What the reconciler needs on a server that does not register a database
+/// itself (before 25.8, registration.rs).
+pub struct ByHand {
+    pub data_dir: PathBuf,
+    /// True while a table conversion is unfinished (conversion.rs).
+    pub converting: Arc<AtomicBool>,
+    /// Asks for the server to be stopped and started again.
+    pub restart: Arc<Notify>,
+}
+
 pub struct Reconciler {
     config: ReplicationConfig,
     client: Client,
     state: Arc<ReplicationState>,
+    by_hand: Option<ByHand>,
 }
 
 impl Reconciler {
-    pub fn new(config: ReplicationConfig, http_port: u16, state: Arc<ReplicationState>) -> Self {
+    /// `by_hand` is `None` when the server registers a database itself.
+    pub fn new(
+        config: ReplicationConfig,
+        http_port: u16,
+        state: Arc<ReplicationState>,
+        by_hand: Option<ByHand>,
+    ) -> Self {
         Self {
             client: Client::new(http_port, &config.user, &config.password),
             config,
             state,
+            by_hand,
         }
     }
 
@@ -586,6 +613,18 @@ impl Reconciler {
                     .await?;
             }
             Action::Create { database, drop_first } => {
+                if self.by_hand.is_some() {
+                    // The server registers this replica under its own name:
+                    // one that changes at the next deploy would lock it out.
+                    let name = self.query("SELECT fqdn() FORMAT TSVRaw").await?;
+                    if name.trim_end() != self.config.interserver_host {
+                        bail!(
+                            "the server takes {} for its own name, not {}: {database} is not created",
+                            name.trim_end(),
+                            self.config.interserver_host
+                        );
+                    }
+                }
                 info!(database, "creating the replicated database");
                 if *drop_first {
                     self.query(&format!("DROP DATABASE IF EXISTS `{database}` SYNC"))
@@ -601,7 +640,38 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Register `databases` on a server that has no statement for it, then
+    /// ask for the restart at which the server takes them as registered.
+    async fn register_by_hand(&self, by_hand: &ByHand, databases: &[&str]) -> Result<()> {
+        // A restart in the middle of a table conversion would leave the
+        // table for conversion.rs to finish; the definitions are not final
+        // before that either.
+        if by_hand.converting.load(Ordering::Relaxed) {
+            bail!("tables are still converting");
+        }
+        if registration::is_pending(&by_hand.data_dir) {
+            for database in databases {
+                info!(database, "registering the database in Keeper");
+                registration::register(&self.client, &by_hand.data_dir, database, &self.config.interserver_host)
+                    .await
+                    .with_context(|| format!("cannot register {database} in Keeper"))?;
+            }
+            registration::clear_pending(&by_hand.data_dir)?;
+            info!("starting the server again: it takes a database as registered at its start");
+        } else {
+            // This start cannot write to Keeper (server_config.rs).
+            registration::mark_pending(&by_hand.data_dir)?;
+            info!("a database is not registered in Keeper: starting the server again to register it");
+        }
+        self.state.restarting.store(true, Ordering::Relaxed);
+        by_hand.restart.notify_one();
+        Ok(())
+    }
+
     async fn pass(&self) -> Result<()> {
+        if self.state.restarting.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let local = self.local_databases().await?;
         let in_keeper = self.databases_in_keeper().await?;
         let actions = plan(
@@ -610,6 +680,24 @@ impl Reconciler {
             self.config.database.as_deref(),
             self.config.join_only,
         );
+        if let Some(by_hand) = &self.by_hand {
+            let unregistered: Vec<&str> = actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Register(database) => Some(database.as_str()),
+                    Action::Create { .. } => None,
+                })
+                .collect();
+            if !unregistered.is_empty() {
+                // Whatever else there is to do waits for the next start.
+                return self.register_by_hand(by_hand, &unregistered).await;
+            }
+            if registration::is_pending(&by_hand.data_dir) {
+                // Nothing was left to register: the next start does not
+                // need to write to Keeper.
+                registration::clear_pending(&by_hand.data_dir)?;
+            }
+        }
         for action in &actions {
             self.apply(action).await?;
         }
@@ -651,7 +739,8 @@ impl Reconciler {
                 Err(e) => {
                     failures += 1;
                     // The server takes a moment to answer after it starts, and
-                    // Keeper may still be electing: quiet at first.
+                    // Keeper may still be electing: quiet at first. A large
+                    // table takes its time to convert, too.
                     if failures == 10 || failures.is_multiple_of(60) {
                         error!(error = %format!("{e:#}"), "replication pass keeps failing");
                     }
@@ -845,6 +934,17 @@ mod tests {
         assert!(has_every_table(&[db("railway", "Replicated", 3), db("default", "Replicated", 1)], &listed));
         // Nothing registered yet: nothing to wait for.
         assert!(has_every_table(&[], &[]));
+    }
+
+    #[test]
+    fn a_replica_is_not_ready_while_its_server_is_restarted() {
+        let state = ReplicationState::default();
+        for flag in [&state.joined, &state.has_tables, &state.caught_up] {
+            flag.store(true, Ordering::Relaxed);
+        }
+        assert_eq!(state.ready(), Ok(()));
+        state.restarting.store(true, Ordering::Relaxed);
+        assert_eq!(state.ready(), Err("registering the databases"));
     }
 
     #[test]
