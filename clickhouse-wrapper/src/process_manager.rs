@@ -17,6 +17,20 @@ use tracing::{error, info, warn};
 
 pub const UPSTREAM_ENTRYPOINT: &str = "/entrypoint.sh";
 
+pub const ACCESS_MANAGEMENT: &str = "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT";
+
+/// What the entrypoint is given for `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT`
+/// when the operator did not choose. Upstream's default is off: the
+/// configured user then cannot run `CREATE USER`, `CREATE ROLE` or `GRANT`,
+/// and the only user the database can ever have is that one. An explicit
+/// value, `0` included, is the operator's.
+fn access_management_default(set: Option<&str>) -> Option<&'static str> {
+    match set {
+        Some(value) if !value.is_empty() => None,
+        _ => Some("1"),
+    }
+}
+
 /// Spawn `/entrypoint.sh [args...]`. With replication on, the entrypoint must
 /// not create `CLICKHOUSE_DB`: it would be a plain database, and the wrapper
 /// creates it replicated (replication.rs).
@@ -26,6 +40,9 @@ pub fn spawn_server(args: &[String], replicated: bool) -> Result<Child> {
     command.args(args);
     if replicated {
         command.env_remove("CLICKHOUSE_DB");
+    }
+    if let Some(value) = access_management_default(std::env::var(ACCESS_MANAGEMENT).ok().as_deref()) {
+        command.env(ACCESS_MANAGEMENT, value);
     }
     spawn(command)
 }
@@ -96,5 +113,18 @@ pub async fn stop(child: &mut Child, timeout: Duration) {
             warn!("the process did not exit in time, killing it");
             let _ = child.kill().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_management_is_on_unless_the_operator_chose() {
+        assert_eq!(access_management_default(None), Some("1"));
+        assert_eq!(access_management_default(Some("")), Some("1"));
+        assert_eq!(access_management_default(Some("0")), None);
+        assert_eq!(access_management_default(Some("1")), None);
     }
 }

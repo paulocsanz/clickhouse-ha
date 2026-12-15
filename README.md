@@ -15,10 +15,10 @@ standalone or as a replica; a ClickHouse Keeper node; and the HAProxy edge of a 
 | `clickhouse-client` in the container | Does not trust the server certificate | Trusts the CA on the volume, so a TLS connection to the service's own domain verifies |
 | Health | none | `GET :8080/health` and `GET :8080/role` |
 | Server stops on its own | Container exits with the server's code, 0 included | Container always exits with a failure |
+| Users made with SQL | Off: `CREATE USER`, `CREATE ROLE` and `GRANT` are refused unless `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1` | On. `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0` turns it off |
 
 Everything else is upstream's entrypoint, unchanged: `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`,
-`CLICKHOUSE_PASSWORD_FILE`, `CLICKHOUSE_DB`, `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT`, init scripts in
-`/docker-entrypoint-initdb.d`. The password is applied from the variable on every boot, so changing it takes a
+`CLICKHOUSE_PASSWORD_FILE`, `CLICKHOUSE_DB`, init scripts in `/docker-entrypoint-initdb.d`. The password is applied from the variable on every boot, so changing it takes a
 redeploy.
 
 Running another program (`docker run <image> clickhouse-client ...`, `bash`) bypasses the wrapper.
@@ -28,6 +28,7 @@ Running another program (`docker run <image> clickhouse-client ...`, `bash`) byp
 | Variable | Default | |
 |---|---|---|
 | `CLICKHOUSE_PASSWORD` | required | Or `CLICKHOUSE_PASSWORD_FILE`, or `CLICKHOUSE_SKIP_USER_SETUP=1` when users come from your own `users.d` files |
+| `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT` | `1` | Whether `CLICKHOUSE_USER` may make users and roles and grant to them with SQL. Upstream's default is `0` |
 | `CLICKHOUSE_LOG_LEVEL` | `information` | Any ClickHouse logger level; an unknown value falls back to the default |
 | `CLICKHOUSE_LOG_RETENTION_DAYS` | `7` | Days the `system.*_log` tables keep their rows; `0` leaves upstream's retention. See "System log retention" |
 | `CLICKHOUSE_TLS_ENABLED` | `true` | `false` opens no TLS listener and issues no certificate |
