@@ -244,6 +244,40 @@ query "$E" "$PASSWORD" "SYSTEM FLUSH LOGS"
 [ "$(ttl_days "$E" "$PASSWORD" metric_log)" = "7" ] && [ "$(ttl_days "$E" "$PASSWORD" text_log)" = "7" ] &&
 	pass "the log tables it does not name keep the retention" || fail "the log tables it does not name keep the retention"
 
+echo "== the templates' own variables"
+# The XML each template file declares, with the reference in it rendered as
+# the platform renders it.
+template_xml() { # template_xml <template file> <days>
+	python3 - "$1" "$2" <<'PY'
+import json, sys
+services = json.load(open(sys.argv[1]))["services"].values()
+xml = next(
+    v["defaultValue"]
+    for s in services
+    for name, v in s["variables"].items()
+    if name == "CLICKHOUSE_EXTRA_CONFIG_XML" and "<clickhouse>" in v["defaultValue"]
+)
+print(xml.replace("${{CLICKHOUSE_LOG_RETENTION_DAYS}}", sys.argv[2]), end="")
+PY
+}
+for template in clickhouse clickhouse-ha; do
+	T="$PREFIX-t-$template"
+	docker volume create --label "$LABEL" "$T" >/dev/null
+	start "$T" "$T" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_TLS_ENABLED=false \
+		-e CLICKHOUSE_LOG_RETENTION_DAYS=7 -e "CLICKHOUSE_EXTRA_CONFIG_XML=$(template_xml "template/$template.json" 7)"
+	check "$template.json: /health answers 200" wait_healthy "$T"
+	query "$T" "$PASSWORD" "SELECT 1 FORMAT Null"
+	query "$T" "$PASSWORD" "SYSTEM FLUSH LOGS"
+	[ "$(query "$T" "$PASSWORD" "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('trace_log', 'text_log', 'metric_log', 'asynchronous_metric_log', 'processors_profile_log', 'query_metric_log', 'query_thread_log', 'query_views_log', 'asynchronous_insert_log', 'opentelemetry_span_log', 'background_schedule_pool_log')")" = "0" ] &&
+		pass "$template.json: the eleven high-volume log tables are not written" ||
+		fail "$template.json: the eleven high-volume log tables are not written"
+	[ "$(ttl_days "$T" "$PASSWORD" query_log)$(ttl_days "$T" "$PASSWORD" part_log)$(ttl_days "$T" "$PASSWORD" error_log)" = "777" ] &&
+		[ "$(ttl_days "$T" "$PASSWORD" backup_log)" = "7" ] &&
+		pass "$template.json: the tables it keeps, named in the XML or not, hold the days" ||
+		fail "$template.json: the tables it keeps, named in the XML or not, hold the days"
+	docker rm -f "$T" >/dev/null
+done
+
 echo
 if [ "$FAILURES" -eq 0 ]; then
 	echo "all scenarios passed"

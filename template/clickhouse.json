@@ -60,6 +60,16 @@
           "isOptional": false,
           "description": "Time the server gets to stop cleanly on a redeploy.",
           "defaultValue": "60"
+        },
+        "CLICKHOUSE_LOG_RETENTION_DAYS": {
+          "isOptional": false,
+          "description": "Days the server keeps the rows of its system log tables, such as the query log.",
+          "defaultValue": "7"
+        },
+        "CLICKHOUSE_EXTRA_CONFIG_XML": {
+          "isOptional": true,
+          "description": "Extra server configuration. The default switches the high-volume system log tables off; edit it to choose which ones the server writes.",
+          "defaultValue": "<clickhouse>\n  <!-- High-volume diagnostic logs: disabled -->\n  <trace_log remove=\"remove\"/>\n  <text_log remove=\"remove\"/>\n  <metric_log remove=\"remove\"/>\n  <asynchronous_metric_log remove=\"remove\"/>\n  <processors_profile_log remove=\"remove\"/>\n  <query_metric_log remove=\"remove\"/>\n  <query_thread_log remove=\"remove\"/>\n  <query_views_log remove=\"remove\"/>\n  <asynchronous_insert_log remove=\"remove\"/>\n  <opentelemetry_span_log remove=\"remove\"/>\n  <background_schedule_pool_log remove=\"remove\"/>\n\n  <!-- Useful logs: kept for CLICKHOUSE_LOG_RETENTION_DAYS days -->\n  <query_log><ttl>event_date + INTERVAL ${{CLICKHOUSE_LOG_RETENTION_DAYS}} DAY DELETE</ttl></query_log>\n  <part_log><ttl>event_date + INTERVAL ${{CLICKHOUSE_LOG_RETENTION_DAYS}} DAY DELETE</ttl></part_log>\n  <error_log><ttl>event_date + INTERVAL ${{CLICKHOUSE_LOG_RETENTION_DAYS}} DAY DELETE</ttl></error_log>\n</clickhouse>"
         }
       },
       "networking": {},

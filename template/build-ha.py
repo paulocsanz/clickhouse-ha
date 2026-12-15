@@ -61,6 +61,27 @@ cluster = {
 root_variables = {name: var(value, preserveExisting=True) for name, value in kept.items()}
 root_variables.update({name: var(value) for name, value in cluster.items()})
 
+# The two variables that decide the system log tables, read from the
+# standalone template so both start with the same tables. A server that
+# already has them keeps its own.
+_standalone = json.loads(pathlib.Path(__file__).with_name("clickhouse.json").read_text())
+(_standalone_service,) = _standalone["services"].values()
+system_logs = {
+    name: _standalone_service["variables"][name]
+    for name in ["CLICKHOUSE_LOG_RETENTION_DAYS", "CLICKHOUSE_EXTRA_CONFIG_XML"]
+}
+
+
+def optional(name):
+    # Emptying the XML is a choice; the deploy dialog would ask for it otherwise.
+    return {"isOptional": True} if system_logs[name]["isOptional"] else {}
+
+
+root_variables.update({
+    name: var(declared["defaultValue"], preserveExisting=True, **optional(name))
+    for name, declared in system_logs.items()
+})
+
 replica_variables = {
     name: var(root_ref(name))
     for name in [
@@ -69,6 +90,7 @@ replica_variables = {
         *cluster,
     ]
 }
+replica_variables.update({name: var(root_ref(name), **optional(name)) for name in system_logs})
 replica_variables.update({
     "CLICKHOUSE_HOST": var("${{RAILWAY_PRIVATE_DOMAIN}}"),
     "CLICKHOUSE_URL": var(kept["CLICKHOUSE_URL"]),
@@ -270,6 +292,7 @@ _node = {
     "CLICKHOUSE_NATIVE_URL": "Private URL of this replica's native protocol. Applications use the one on ClickHouse HA.",
     "SSL_CERT_DAYS": "Validity of the server certificate, in days.",
     "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": "Time the server gets to stop cleanly on a redeploy.",
+    **{name: declared["description"] for name, declared in system_logs.items()},
     "CLICKHOUSE_REPLICATION_ENABLED": "Runs the server as a replica of the cluster.",
     "CLICKHOUSE_KEEPER_HOSTS": "ClickHouse Keeper nodes the replicas coordinate through.",
     "CLICKHOUSE_INTERSERVER_PASSWORD": "Secret the replicas authenticate to each other with.",

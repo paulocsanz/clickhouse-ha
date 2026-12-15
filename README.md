@@ -93,6 +93,27 @@ sizes above, not a run of its own). The XML the community ClickHouse template sh
 tables removed, a TTL on `query_log`, `part_log` and `error_log`) was run unchanged on this image and on upstream
 with that template's start command: the same eleven log tables exist on both, with the same TTL on its three.
 
+### In the templates
+
+Both templates (`template/clickhouse.json`, and the cluster's first replica in `template/clickhouse-ha.json`)
+declare the two variables, so they show in the deploy dialog with their defaults and can be changed there:
+
+- `CLICKHOUSE_LOG_RETENTION_DAYS`, `7`.
+- `CLICKHOUSE_EXTRA_CONFIG_XML`, the community ClickHouse template's XML word for word: eleven high-volume tables
+  removed (`trace_log`, `text_log`, `metric_log`, `asynchronous_metric_log`, `processors_profile_log`,
+  `query_metric_log`, `query_thread_log`, `query_views_log`, `asynchronous_insert_log`, `opentelemetry_span_log`,
+  `background_schedule_pool_log`) and `query_log`, `part_log` and `error_log` kept for
+  `${{CLICKHOUSE_LOG_RETENTION_DAYS}}` days. The tables the XML does not name get the same number from the image.
+
+The other replicas reference the first replica's two variables. Empty the XML and the server writes every table
+again, each kept for the number of days. Run from the template files on 26.8: with 7 and with 14 the eleven tables
+are absent and every other log table carries that number.
+
+With this XML the number goes into the TTL of the three tables it names as written, so `0` there is a TTL of zero
+days and those three keep no rows at all (seen: `query_log` stayed empty). To keep their rows for good, remove the
+three `<ttl>` lines as well as setting `0`. On an image from before this retention the variable reaches only those
+three tables.
+
 ## TLS
 
 A private CA is created once in `/var/lib/clickhouse/railway-tls/` and kept for the life of the volume. The server
