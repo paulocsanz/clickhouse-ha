@@ -195,7 +195,7 @@ release:
 |---|---|---|
 | 25.12 and later | the one named after a replicated database | `clusterAllReplicas('railway', system.query_log)` |
 | 25.10, 25.11 | either | |
-| 25.8, 25.9 | `all_replicas` | `clusterAllReplicas('all_replicas', system.query_log)` |
+| 25.9 and earlier | `all_replicas` | `clusterAllReplicas('all_replicas', system.query_log)` |
 
 ```sql
 SELECT hostName(), count() FROM clusterAllReplicas('railway', system.query_log) GROUP BY 1
@@ -203,8 +203,10 @@ SELECT hostName(), count() FROM clusterAllReplicas('railway', system.query_log) 
 
 - The cluster of a database is every replica registered for it, the ones that are down included: the query fails
   while one is down, unless you add `SETTINGS skip_unavailable_shards = 1`. Before 25.10 it does not answer at all
-  beyond the replica asked (`DNS_ERROR`): the server lists the other replicas by their container hostnames, which
-  no other container resolves, and has no setting for it.
+  beyond the replica asked. On 25.8 and 25.9 the server lists the other replicas by their container hostnames,
+  which no other container resolves, and has no setting for it (`DNS_ERROR`). Before 25.8 the other replica is
+  reached and refuses the query (`Authentication failed`): the secret between the replicas of a database is a
+  setting of each database there, not of the server.
 - `all_replicas` is the replicas that are up, by private domain. Each one registers itself in Keeper
   (`/clickhouse/discovery/all_replicas`) for as long as it runs; none is told the list. A replica that dies leaves
   the cluster when its Keeper session ends (17 and 24 seconds in two runs); until then the query fails on it.
@@ -298,19 +300,43 @@ standalone server ran. Run both suites with `IMAGE` built on a version before pu
 |---|---|---|
 | 26.1 to 26.11 | passes | passes |
 | 25.8 to 25.12 | passes | passes |
-| 25.1 to 25.7 | passes (run on 25.7) | cannot work: no `SYSTEM RESTORE DATABASE REPLICA` (a syntax error there; it came with 25.8). The image build fails on these |
-| 24.x | two TLS checks fail | cannot work: the same, and Keeper wants `/var/lib/clickhouse-keeper` |
-| 23.x | not run | cannot work: no `convert_to_replicated` either (it came with 24.2) |
+| 24.2 to 25.7 | passes (every minor run) | passes (every minor run) |
+| 23.x, 24.1 | not run | cannot work: no `convert_to_replicated` flag (it came with 24.2). The image build fails on these |
 
-The template's conversion gate says the same (`template/build-ha.py`): majors 25 and 26, from 25.8 on. A service
-on 25.1 to 25.7 converts too, and is upgraded by the conversion: every node starts on the 25.8 image, which opens
-the older data directory (checked on stock volumes from 25.3, 25.4 and 25.7). There is no way back to the older
-minor. The conversion never crosses a major: a service on 23.x or 24.x is refused before a service is created, and
-its owner moves it to 25.8 or later first. (The 25.8 image does open 23.3 to 24.12 volumes; it is a choice not to
-upgrade a major on the customer's behalf.)
+The template's conversion gate says the same (`template/build-ha.py`): majors 24, 25 and 26, from 24.2 on. A
+conversion never changes the version: every node starts on the image of the `major.minor` the standalone server
+ran. A service on 23.x or 24.1 is refused before a service is created, and its owner moves it to 24.2 or later
+first.
 
 A Railway domain on the database moves to HAProxy at conversion (`edgeHttpPort`), which serves the HTTP interface
 on the same port.
+
+What differs before 25.8, and the wrapper handles:
+
+- **No `SYSTEM RESTORE DATABASE REPLICA`.** A server that starts with a `Replicated` database Keeper has never
+  seen lays the database's path out there, finds no replica of its own and leaves the database read-only. The
+  wrapper registers the database itself, through the server (`INSERT INTO system.zookeeper`): each table's
+  definition from the volume, byte for byte, and the replica with the id the server will look for. It then starts
+  the server a second time in the same container, and the server takes the database as registered ("Will create
+  new replica from log pointer 1"). `/health` answers 503 until that second start is up. Writing to Keeper through
+  the server (`allow_zookeeper_write`) is on for that one start only, told by a file on the volume
+  (`railway-registration-pending`), so a start stopped halfway is picked up by the next.
+- **A replica is tied to the container's hostname.** The id a server registers a replica under carries the name it
+  takes for its own, and before 25.8 a server that finds another name there refuses the replica
+  (`REPLICA_ALREADY_EXISTS`) and leaves the database read-only. On the platform the hostname is the container id,
+  new at every deploy. The wrapper puts `RAILWAY_PRIVATE_DOMAIN` first for the hostname in `/etc/hosts`, so the
+  name the server takes (`fqdn()`) is the private domain, on every deploy. Where it cannot, it registers nothing
+  and creates no database, and says so in the log.
+- **The cluster named after a database does not answer** beyond the replica asked: see "Querying every replica".
+- **A `Replicated` database is experimental before 24.4.** The profile the configured user gets with replication
+  on (`railway_replicated`) turns `allow_experimental_database_replicated` on there.
+- **Keeper wants a directory outside the volume**: before 25 a RocksDB directory it makes at every start, before
+  24.8 the processed copy of its configuration. `keeper_server.storage_path` and `path` keep both on the volume.
+- **The images before 25 ship OpenSSL 1.1.1 and HAProxy 2.0.** The CA is requested with a configuration of the
+  wrapper's own (on top of the system one, 1.1.1 writes the basic constraints twice and nothing verifies against
+  that CA), and the edge's health check is written the way 2.0 reads it. Neither changes on a newer image.
+- `clickhouse-keeper-client` has no `--identity` before 25, so it cannot read what the replicas created in Keeper
+  with `CLICKHOUSE_KEEPER_PASSWORD` set. Read it through a replica (`system.zookeeper`).
 
 What differs before 26, and the wrapper handles: a server that starts with a `Replicated` database Keeper has
 never seen creates the database's path there itself, empty (so "in Keeper" means "has a replica registered");
