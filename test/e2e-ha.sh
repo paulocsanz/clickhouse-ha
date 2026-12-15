@@ -62,7 +62,7 @@ run() { # run <name> [docker run args...]: a container on the network with its o
 	local name=$1
 	shift
 	docker volume create --label "$LABEL" "$name" >/dev/null
-	docker run -d --label "$LABEL" --name "$name" --hostname "c-${name##*-}" --domainname "$PREFIX.invalid" --network "$NETWORK" \
+	docker run -d --label "$LABEL" --name "$name" --hostname "${CONTAINER_HOSTNAME:-c-${name##*-}}" --domainname "$PREFIX.invalid" --network "$NETWORK" \
 		--ulimit nofile=262144:262144 -v "$name:/var/lib/clickhouse" \
 		-e "RAILWAY_PRIVATE_DOMAIN=$name" "$@" "$IMAGE" >/dev/null
 }
@@ -117,6 +117,10 @@ count_is() { # count_is <container> <table> <expected>
 	[ "$(query "$1" "SELECT count() FROM $2" 2>/dev/null)" = "$3" ]
 }
 
+table_is_gone() { # table_is_gone <container> <table>
+	[ "$(query "$1" "EXISTS TABLE $2" 2>/dev/null)" = "0" ]
+}
+
 reads_as() { # reads_as <container> <user> <password>: that user logs in there and reads app.events
 	[ "$(docker exec "$1" clickhouse-client --host localhost --user "$2" --password "$3" --query "SELECT count() > 0 FROM app.events" 2>/dev/null)" = 1 ]
 }
@@ -163,8 +167,18 @@ release() { # release <container>: 2508 for 25.8.33.6
 	query "$1" "SELECT toUInt32(splitByChar('.', version())[1]) * 100 + toUInt32(splitByChar('.', version())[2])"
 }
 
+# Before 25.8 a server refuses its own replica of a database once the
+# container's hostname changes, so the wrapper makes the name the server takes
+# for its own the one the others reach it at.
+names_itself_as_reached() { # names_itself_as_reached <container>
+	[ "$(release "$1")" -lt 2508 ]
+}
+
 # From 25.10 a replicated database lists its replicas by the name the others
-# reach them at; before, by the container's hostname.
+# reach them at, and its cluster answers. On 25.8 and 25.9 it lists them by the
+# container's hostname. Before 25.8 the name resolves (above), but the
+# database does not read the secret between the replicas from the server's
+# configuration, and the other replica refuses the query.
 database_cluster_resolves() { # database_cluster_resolves <container>
 	[ "$(release "$1")" -ge 2510 ]
 }
@@ -206,7 +220,10 @@ query "$S1" "CREATE TABLE app.local_only (x UInt8) ENGINE = Log"
 query "$S1" "INSERT INTO app.local_only VALUES (1)"
 query "$S1" "CREATE TABLE default.d (x UInt8) ENGINE = MergeTree ORDER BY x"
 query "$S1" "INSERT INTO default.d VALUES (1), (2)"
-query "$S1" "CREATE ROLE reader; GRANT SELECT ON app.* TO reader; CREATE USER analyst IDENTIFIED BY 'analyst-pass-1'; GRANT reader TO analyst"
+for statement in "CREATE ROLE reader" "GRANT SELECT ON app.* TO reader" \
+	"CREATE USER analyst IDENTIFIED BY 'analyst-pass-1'" "GRANT reader TO analyst"; do
+	query "$S1" "$statement"
+done
 check "a user made with SQL reads through its role" reads_as "$S1" analyst analyst-pass-1
 is "tables start unreplicated" "$(engine_of "$S1" app events)" "MergeTree"
 STANDALONE_CA=$(fingerprint "$S1" ca.crt)
@@ -251,7 +268,8 @@ check "and of the table in the default database" eventually 30 count_is "$S2" de
 is "the view answers on it" "$(query "$S2" "SELECT c FROM app.total")" "100000"
 is "a Log table keeps its rows on the first node only" "$(query "$S2" "SELECT count() FROM app.local_only")" "0"
 check "the user of the first replica logs in on it" reads_as "$S2" analyst analyst-pass-1
-query "$S2" "CREATE USER loader IDENTIFIED BY 'loader-pass-1'; GRANT reader TO loader"
+query "$S2" "CREATE USER loader IDENTIFIED BY 'loader-pass-1'"
+query "$S2" "GRANT reader TO loader"
 check "a user made on one replica logs in on the other" eventually 15 reads_as "$S1" loader loader-pass-1
 query "$S2" "INSERT INTO app.events SELECT number + 1000000, 'from-s2' FROM numbers(7)"
 check "a write on the new replica reaches the first" eventually 30 count_is "$S1" app.events 100007
@@ -263,9 +281,14 @@ check "a database created on one replica appears on the other" eventually 45 \
 	bash -c "[ \"\$(docker exec $S2 clickhouse-client --host localhost --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'later'\")\" = Replicated ]"
 
 echo "== one query on every replica"
-is "the server's own hostname is not the name the others reach it at" "$(query "$S2" "SELECT fqdn()")" "c-s2.$PREFIX.invalid"
+is "the container's hostname is not the name the others reach it at" "$(query "$S2" "SELECT hostName()")" "c-s2"
 docker exec "$S1" getent hosts "c-s2.$PREFIX.invalid" >/dev/null &&
-	fail "and no other replica resolves it" || pass "and no other replica resolves it"
+	fail "and no other replica resolves its full name" || pass "and no other replica resolves its full name"
+if names_itself_as_reached "$S2"; then
+	is "before 25.8 the server takes the name the others reach it at for its own" "$(query "$S2" "SELECT fqdn()")" "$S2"
+else
+	is "the server takes the container's full name for its own" "$(query "$S2" "SELECT fqdn()")" "c-s2.$PREFIX.invalid"
+fi
 if declares_all_replicas "$S1"; then
 	EVERY_REPLICA=all_replicas
 	check "all_replicas answers one row per replica" eventually 30 answer "$S1" all_replicas "id-$S1,id-$S2"
@@ -285,12 +308,16 @@ if database_cluster_resolves "$S1"; then
 	is "the database's own cluster answers one row per replica" "$(replicas_of "$S1" app)" "id-$S1,id-$S2"
 	is "asked on the other replica too" "$(replicas_of "$S2" app)" "id-$S1,id-$S2"
 	is "and so does the cluster of a database created later" "$(replicas_of "$S2" later)" "id-$S1,id-$S2"
+elif names_itself_as_reached "$S1"; then
+	grep -q "Received from $S2:9000.*Authentication failed" <<<"$(query "$S1" "SELECT 1 FROM clusterAllReplicas('app', system.one)" 2>&1)" &&
+		pass "before 25.8 the database's own cluster reaches the other replica, which refuses the query" ||
+		fail "before 25.8 the database's own cluster reaches the other replica, which refuses the query"
 else
 	# The row of the node asked, then the other replica by a name nobody
-	# resolves. No setting changes the name before 25.10.
+	# resolves. No setting changes the name on 25.8 and 25.9.
 	grep -q "c-s2.$PREFIX.invalid.*DNS_ERROR" <<<"$(query "$S1" "SELECT 1 FROM clusterAllReplicas('app', system.one)" 2>&1)" &&
-		pass "before 25.10 the database's own cluster names the other replica by its container hostname" ||
-		fail "before 25.10 the database's own cluster names the other replica by its container hostname"
+		pass "on 25.8 and 25.9 the database's own cluster names the other replica by its container hostname" ||
+		fail "on 25.8 and 25.9 the database's own cluster names the other replica by its container hostname"
 fi
 query "$S1" "SELECT * FROM system.named_collections FORMAT Vertical" 2>&1 | grep -q "$(printf 'railway-clickhouse-cluster:e2e-interserver' | openssl dgst -sha256 -r | cut -d' ' -f1)" &&
 	fail "the secret between the replicas is not shown to the user" ||
@@ -323,10 +350,13 @@ grep -q 'Not authenticated' <<<"$(keeper_client "ls '/clickhouse'")" &&
 	pass "a session with no identity cannot list them" || fail "a session with no identity cannot list them"
 grep -q 'Not authenticated' <<<"$(keeper_client "create '/clickhouse/intruder' 'x'")" &&
 	pass "nor write next to them" || fail "nor write next to them"
-grep -q 'Not authenticated' <<<"$(keeper_client "ls '/clickhouse'" --identity clickhouse:wrong)" &&
-	pass "nor does a wrong secret" || fail "nor does a wrong secret"
-grep -q 'databases' <<<"$(keeper_client "ls '/clickhouse'" --identity clickhouse:e2e-keeper)" &&
-	pass "the replicas' identity reads them" || fail "the replicas' identity reads them"
+# The client of an older release takes no identity.
+if docker exec "$S2" clickhouse-keeper-client --help 2>&1 | grep -q -- '--identity'; then
+	grep -q 'Not authenticated' <<<"$(keeper_client "ls '/clickhouse'" --identity clickhouse:wrong)" &&
+		pass "nor does a wrong secret" || fail "nor does a wrong secret"
+	grep -q 'databases' <<<"$(keeper_client "ls '/clickhouse'" --identity clickhouse:e2e-keeper)" &&
+		pass "the replicas' identity reads them" || fail "the replicas' identity reads them"
+fi
 is "a snapshot cannot be asked for without a session" \
 	"$(docker exec "$K1" bash -c 'exec 3<>/dev/tcp/127.0.0.1/9181; printf csnp >&3; cat <&3')" ""
 
@@ -427,6 +457,21 @@ if database_cluster_resolves "$S3"; then
 	is "and so does the database's own cluster" "$(replicas_of "$S3" app)" "id-$S1,id-$S2,id-$S3"
 fi
 
+echo "== a replica is deployed again: a new container, under another hostname"
+# What a deploy does on the platform, where the hostname is the container id.
+docker stop -t 60 "$S3" >/dev/null
+docker rm "$S3" >/dev/null
+CONTAINER_HOSTNAME="again-$$" member "$S3"
+check "/health answers 200" wait_healthy "$S3"
+is "the container has another hostname" "$(query "$S3" "SELECT hostName()")" "again-$$"
+is "it kept its rows" "$(query "$S3" "SELECT count() FROM app.events")" "100015"
+query "$S3" "CREATE TABLE app.after_deploy (x UInt8) ENGINE = ReplicatedMergeTree ORDER BY x" >/dev/null
+query "$S3" "INSERT INTO app.after_deploy VALUES (1), (2)"
+check "a table made on it reaches the others" eventually 30 count_is "$S1" app.after_deploy 2
+query "$S1" "DROP TABLE app.after_deploy SYNC" >/dev/null
+check "and one dropped on another leaves it" eventually 30 table_is_gone "$S3" app.after_deploy
+check "one query still answers one row for each of the three" eventually 30 answer "$S1" "$EVERY_REPLICA" "id-$S1,id-$S2,id-$S3"
+
 S2_LOG=$(docker logs "$S2" 2>&1)
 is "the edge's probes leave no error in a replica's log" "$(grep -c 'Broken pipe' <<<"$S2_LOG" || true)" "0"
 
@@ -482,7 +527,8 @@ query "$S1" "INSERT INTO app.events SELECT number + 2000000, 'standalone' FROM n
 query "$S1" "CREATE TABLE app.plain_again (x UInt8) ENGINE = MergeTree ORDER BY x"
 is "it takes writes and plain tables" "$(query "$S1" "SELECT count() FROM app.events")" "100020"
 S1_LOG=$(docker logs "$S1" 2>&1)
-is "its log has no error" "$(grep -c '"level":"error"' <<<"$S1_LOG" || true)" "0"
+# 24.2 to 24.4 log one error of their own at every start, about cgroups.
+is "its log has no error" "$(grep '"level":"error"' <<<"$S1_LOG" | grep -vc 'cgroup memory observer' || true)" "0"
 
 echo "== and on again, with new Keeper nodes"
 docker stop -t 60 "$S1" >/dev/null
