@@ -120,7 +120,10 @@ async fn run_server(args: &[String]) -> Result<()> {
     // replica a converted database would have nobody to register it.
     match &config.replication {
         Some(replication) if !replication.join_only => {
-            let declared = replication::convert_offline(&config.data_dir)?;
+            let declared = replication::convert_offline(
+                &config.data_dir,
+                replication::TableConversion::for_release(release),
+            )?;
             if !declared.is_empty() && !registers_itself {
                 registration::mark_pending(&config.data_dir)?;
             }

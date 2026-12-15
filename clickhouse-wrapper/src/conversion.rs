@@ -22,6 +22,13 @@
 //! `SYSTEM RESTORE REPLICA`, and every part left in `detached/` that was not
 //! there before the conversion is attached. The same holds when replication
 //! was turned off again in between: the parts go back into the plain table.
+//!
+//! Before 24.2 the server has no flag and converts nothing. The wrapper
+//! rewrites the engine itself (replication.rs) and records the table the same
+//! way; the table then is, from its first start, what a flagged one is after
+//! a stop before Keeper: replicated on the volume, unknown to Keeper,
+//! read-only. The same statement registers it, and a stop in the middle of
+//! that is finished the same way.
 
 use crate::client::Client;
 use anyhow::{Context, Result};
