@@ -305,8 +305,8 @@ standalone server ran. Run both suites with `IMAGE` built on a version before pu
 
 The template's conversion gate says the same (`template/build-ha.py`): majors 24, 25 and 26, from 24.2 on. A
 conversion never changes the version: every node starts on the image of the `major.minor` the standalone server
-ran. A service on 23.x or 24.1 is refused before a service is created, and its owner moves it to 24.2 or later
-first.
+ran. A service on 23.x or 24.1 is refused before a service is created: those releases have no
+`convert_to_replicated` flag, and converting their tables without it is not built yet.
 
 A Railway domain on the database moves to HAProxy at conversion (`edgeHttpPort`), which serves the HTTP interface
 on the same port.
