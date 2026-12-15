@@ -176,7 +176,19 @@ check "no TLS listener is opened" bash -c "! docker exec $D wget -qO- --no-check
 
 echo "== retention of the system log tables"
 query "$D" "$PASSWORD" "SYSTEM FLUSH LOGS"
-[ "$(query "$D" "$PASSWORD" "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.tables WHERE database = 'system' AND engine = 'MergeTree' AND name LIKE '%\\_log' AND create_table_query NOT LIKE '% TTL %' ORDER BY name)")" = "opentelemetry_span_log" ] &&
+# Upstream's own config.xml with the comments out: what it declares for a log
+# table differs between versions (26.10 moved most of it into the server).
+upstream_declares() { # upstream_declares <container> <log table> <text>
+	docker exec "$1" cat /etc/clickhouse-server/config.xml | python3 -c '
+import re, sys
+xml = re.sub(r"<!--.*?-->", "", sys.stdin.read(), flags=re.S)
+table = re.search(r"<%s>(.*?)</%s>" % (sys.argv[1], sys.argv[1]), xml, re.S)
+sys.exit(0 if table and sys.argv[2] in table.group(1) else 1)' "$2" "$3"
+}
+# The one table that may go without: where upstream defines it by its engine
+# (up to 26.9), the server refuses a TTL next to it.
+upstream_declares "$D" opentelemetry_span_log "<engine>" && without="opentelemetry_span_log" || without=""
+[ "$(query "$D" "$PASSWORD" "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.tables WHERE database = 'system' AND engine = 'MergeTree' AND name LIKE '%\\_log' AND create_table_query NOT LIKE '% TTL %' ORDER BY name)")" = "$without" ] &&
 	pass "every log table has a retention, but the one upstream defines by its engine" ||
 	fail "every log table has a retention, but the one upstream defines by its engine"
 [ "$(ttl_days "$D" "$PASSWORD" query_log)" = "7" ] && [ "$(ttl_days "$D" "$PASSWORD" asynchronous_metric_log)" = "7" ] &&

@@ -49,7 +49,8 @@ twenty more). Upstream gives a retention to a few of them and keeps the others f
 grow on a server nobody queries. This image gives every one of them a TTL of `CLICKHOUSE_LOG_RETENTION_DAYS` days,
 7 unless set. No table is switched off: only how long its rows stay changes.
 
-- A table upstream already keeps for fewer days keeps upstream's number (`asynchronous_insert_log`, 3 days).
+- A table upstream already keeps for fewer days keeps upstream's number (`asynchronous_insert_log`, 3 days). Up to
+  26.9 upstream's file says so; from 26.10 the server has it built in, and the image carries the same numbers.
 - `opentelemetry_span_log` gets none: upstream defines it by its engine and it has no `event_date`. It is written
   only when queries carry a trace context.
 - `0` writes nothing and the tables are upstream's. A value that is not a whole number of days stops the boot.
