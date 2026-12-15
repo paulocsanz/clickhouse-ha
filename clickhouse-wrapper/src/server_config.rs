@@ -77,8 +77,13 @@ const KEEPER_DISCOVERY: &str = "/clickhouse/discovery";
 /// The named collection every replicated database reads the credential of
 /// its own cluster from (the cluster named after the database).
 const CLUSTER_COLLECTION: &str = "railway_cluster";
-/// The last release, as `(year, month)`, on which [`CLUSTER_NAME`] is
-/// declared: the last one that re-reads the list of replicas on a timer.
+/// The first release, as `(year, month)`, on which [`CLUSTER_NAME`] is
+/// declared: the first whose discovery takes a secret. Before, a query sent
+/// through it reaches the other replicas as a user with no password, which
+/// they refuse.
+const FIRST_RELEASE_WITH_DISCOVERY: (u32, u32) = (24, 1);
+/// The last release on which it is declared: the last one that re-reads the
+/// list of replicas on a timer.
 const LAST_RELEASE_WITH_DISCOVERY: (u32, u32) = (25, 11);
 pub const HTTPS_PORT: u16 = 8443;
 pub const NATIVE_TLS_PORT: u16 = 9440;
@@ -217,7 +222,12 @@ impl BetweenReplicas {
     /// `release` is the server's, `None` when it could not be read: then
     /// `all_replicas` is left out, as on the newest release.
     pub fn new(secret: String, release: Option<(u32, u32)>) -> Self {
-        Self { secret, discovery: release.is_some_and(|release| release <= LAST_RELEASE_WITH_DISCOVERY) }
+        Self {
+            secret,
+            discovery: release.is_some_and(|release| {
+                (FIRST_RELEASE_WITH_DISCOVERY..=LAST_RELEASE_WITH_DISCOVERY).contains(&release)
+            }),
+        }
     }
 }
 
@@ -243,7 +253,7 @@ pub fn server_release() -> Option<(u32, u32)> {
 ///   for the cluster ClickHouse names after the database. From 25.10 that
 ///   cluster lists the replicas by `interserver_http_host`; before, by the
 ///   container's hostname, and no setting changes that.
-/// - `all_replicas`, up to 25.11: each replica registers `own_host` and its
+/// - `all_replicas`, from 24.1 to 25.11: each replica registers `own_host` and its
 ///   native port in Keeper for as long as its session there lives, so the
 ///   cluster is the replicas that are up. The server reads `<discovery>`
 ///   only with the `allow_experimental_cluster_discovery` switch.
@@ -395,6 +405,27 @@ pub fn write_extra(config_d: &Path, xml: Option<&str>) -> Result<()> {
     }
 }
 
+/// The first release whose server reads its certificate again when the files
+/// change. An older one does only when it reads its configuration again,
+/// which it does when a configuration file is newer than the last it read.
+const FIRST_RELEASE_THAT_WATCHES_ITS_CERTIFICATE: (u32, u32) = (23, 8);
+
+/// After the certificate was replaced under a running server: on a release
+/// that does not watch the files, give the drop-in a new modification time,
+/// so that the server reads its configuration, and with it the certificate,
+/// again. The drop-in itself is unchanged.
+pub fn reread_certificate(config_d: &Path, release: Option<(u32, u32)>) -> Result<()> {
+    if release.is_none_or(|release| release >= FIRST_RELEASE_THAT_WATCHES_ITS_CERTIFICATE) {
+        return Ok(());
+    }
+    let path = config_d.join(DROP_IN_NAME);
+    std::fs::File::options()
+        .append(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+        .with_context(|| format!("failed to touch {}", path.display()))
+}
+
 /// Point `clickhouse-client` in this container at the CA that signed the
 /// server's certificate.
 pub fn write_client(tls: &TlsFiles) -> Result<()> {
@@ -530,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn all_replicas_is_declared_only_while_the_server_re_reads_the_list() {
+    fn all_replicas_is_declared_only_where_it_takes_a_secret_and_re_reads_the_list() {
         let declares = |release| {
             let xml = render_clusters("ch-1.internal", &BetweenReplicas::new("derived".into(), release));
             // The secret of a database's own cluster is there on every release.
@@ -538,6 +569,10 @@ mod tests {
             assert_eq!(xml.contains("<discovery>"), xml.contains("allow_experimental_cluster_discovery"));
             xml.contains("<all_replicas>")
         };
+        // Before 24.1 its discovery takes no secret.
+        assert!(!declares(Some((23, 3))));
+        assert!(!declares(Some((23, 12))));
+        assert!(declares(Some((24, 1))));
         assert!(declares(Some((25, 8))));
         assert!(declares(Some((25, 11))));
         assert!(!declares(Some((25, 12))));
@@ -545,6 +580,25 @@ mod tests {
         assert!(!declares(Some((26, 11))));
         // A release that cannot be read is taken for a new one.
         assert!(!declares(None));
+    }
+
+    #[test]
+    fn a_server_before_23_8_is_made_to_read_its_certificate_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DROP_IN_NAME);
+        std::fs::write(&path, "<clickhouse/>").unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options().append(true).open(&path).unwrap().set_modified(long_ago).unwrap();
+        let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // A server that watches the files, and one whose release is unknown, are left alone.
+        reread_certificate(dir.path(), Some((23, 8))).unwrap();
+        reread_certificate(dir.path(), None).unwrap();
+        assert_eq!(modified(), long_ago);
+
+        reread_certificate(dir.path(), Some((23, 3))).unwrap();
+        assert!(modified() > long_ago);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "<clickhouse/>");
     }
 
     #[test]

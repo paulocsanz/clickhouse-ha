@@ -11,6 +11,13 @@
 //! the server acts on while loading. Both are edits ClickHouse documents or
 //! reads back as its own; nothing is copied or rewritten.
 //!
+//! The flag came with 24.2. On an older server the wrapper makes the edit the
+//! flag asks the server for: the table's `ENGINE` line gets the `Replicated`
+//! prefix and the default Keeper path and replica name. The server then loads
+//! a replicated table Keeper has never seen, read-only, and `conversion.rs`
+//! registers it with `SYSTEM RESTORE REPLICA`, the statement the server's own
+//! conversion ends with.
+//!
 //! **Once the server answers** (`Reconciler`), through queries:
 //!
 //! - A local replicated database that Keeper does not know is registered
@@ -88,6 +95,62 @@ fn is_materialized_view(metadata: &str) -> bool {
 pub fn needs_table_conversion(metadata: &str) -> bool {
     !is_materialized_view(metadata)
         && engine(metadata).is_some_and(|e| e.ends_with("MergeTree") && !e.starts_with("Replicated"))
+}
+
+/// The first release whose server converts a flagged table itself.
+const FIRST_RELEASE_WITH_THE_FLAG: (u32, u32) = (24, 2);
+
+/// How a `MergeTree` table of a standalone volume becomes a replicated one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableConversion {
+    /// The server does it while loading the table (`convert_to_replicated`).
+    Flag,
+    /// The wrapper rewrites the engine; `conversion.rs` registers the table.
+    Rewrite,
+}
+
+impl TableConversion {
+    /// A release that cannot be read is taken for a current one.
+    pub fn for_release(release: Option<(u32, u32)>) -> Self {
+        if release.is_none_or(|release| release >= FIRST_RELEASE_WITH_THE_FLAG) {
+            Self::Flag
+        } else {
+            Self::Rewrite
+        }
+    }
+}
+
+/// The Keeper path and replica name the server gives a table it converts
+/// (`default_replica_path`, `default_replica_name`), as `plain_engine` reads
+/// them back.
+const REPLICATED_ARGUMENTS: &str = "'/clickhouse/tables/{uuid}/{shard}', '{replica}'";
+
+/// A table's metadata with its `MergeTree`-family engine made replicated: the
+/// name gets the prefix and the Keeper path and replica name go in front of
+/// the engine's own arguments. `Ok(None)` for a table that needs no
+/// conversion; an error when its engine line does not read as expected.
+pub fn replicated_table(metadata: &str) -> Result<Option<String>> {
+    if !needs_table_conversion(metadata) {
+        return Ok(None);
+    }
+    let Some(line) = metadata.lines().find(|l| l.starts_with("ENGINE = ")) else {
+        return Ok(None);
+    };
+    let unexpected = || anyhow::anyhow!("unexpected engine definition: {line}");
+    let definition = &line["ENGINE = ".len()..];
+    let (name, arguments) = match definition.split_once('(') {
+        Some((name, arguments)) => (name, Some(arguments)),
+        None => (definition, None),
+    };
+    if !name.ends_with("MergeTree") || !name.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(unexpected());
+    }
+    let replicated = match arguments {
+        None => format!("ENGINE = Replicated{name}({REPLICATED_ARGUMENTS})"),
+        Some(rest) if rest.starts_with(')') => format!("ENGINE = Replicated{name}({REPLICATED_ARGUMENTS}{rest}"),
+        Some(rest) => format!("ENGINE = Replicated{name}({REPLICATED_ARGUMENTS}, {rest}"),
+    };
+    Ok(Some(metadata.replacen(line, &replicated, 1)))
 }
 
 /// The end of the string literal that starts `text` (a `'`), past its closing
@@ -225,9 +288,10 @@ pub fn revert_offline(data_dir: &Path) -> Result<Vec<String>> {
     Ok(reverted)
 }
 
-/// Declare every user `Atomic` database under `data_dir` replicated and flag
-/// its `MergeTree` tables for conversion. Returns the databases changed.
-pub fn convert_offline(data_dir: &Path) -> Result<Vec<String>> {
+/// Declare every user `Atomic` database under `data_dir` replicated and
+/// convert its `MergeTree` tables the way this server allows. Returns the
+/// databases changed.
+pub fn convert_offline(data_dir: &Path, tables: TableConversion) -> Result<Vec<String>> {
     let metadata_dir = data_dir.join("metadata");
     let mut converted = Vec::new();
     for (name, path, database_sql) in user_databases(&metadata_dir) {
@@ -239,7 +303,7 @@ pub fn convert_offline(data_dir: &Path) -> Result<Vec<String>> {
             continue;
         }
 
-        let flagged = flag_tables(data_dir, &metadata_dir.join(&name))?;
+        let flagged = convert_tables(data_dir, &metadata_dir.join(&name), tables)?;
         let rewritten = database_sql.replacen(
             "ENGINE = Atomic",
             &format!("ENGINE = {}", replicated_engine(&name)),
@@ -252,8 +316,10 @@ pub fn convert_offline(data_dir: &Path) -> Result<Vec<String>> {
     Ok(converted)
 }
 
-/// Flag the `MergeTree` tables of one database; returns how many.
-fn flag_tables(data_dir: &Path, tables_dir: &Path) -> Result<usize> {
+/// Flag the `MergeTree` tables of one database, or rewrite their engine;
+/// returns how many. Tables before their database: stopped halfway, the next
+/// start finds the database still `Atomic` and takes the rest.
+fn convert_tables(data_dir: &Path, tables_dir: &Path, how: TableConversion) -> Result<usize> {
     let Ok(entries) = std::fs::read_dir(tables_dir) else {
         return Ok(0);
     };
@@ -280,11 +346,27 @@ fn flag_tables(data_dir: &Path, tables_dir: &Path) -> Result<usize> {
         }
         // Recorded first: the server does not resume a conversion it was
         // stopped in the middle of (conversion.rs).
-        conversion::note(data_dir, uuid)?;
-        let flag = table_dir.join(CONVERT_FLAG);
-        std::fs::write(&flag, b"")
-            .with_context(|| format!("failed to write {}", flag.display()))?;
-        crate::tls::hand_to_server_user(&flag, &[])?;
+        match how {
+            TableConversion::Flag => {
+                conversion::note(data_dir, uuid)?;
+                let flag = table_dir.join(CONVERT_FLAG);
+                std::fs::write(&flag, b"")
+                    .with_context(|| format!("failed to write {}", flag.display()))?;
+                crate::tls::hand_to_server_user(&flag, &[])?;
+            }
+            TableConversion::Rewrite => {
+                let replicated = match replicated_table(&table_sql) {
+                    Ok(Some(replicated)) => replicated,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        warn!(table = %path.display(), error = %format!("{e:#}"), "left unreplicated");
+                        continue;
+                    }
+                };
+                conversion::note(data_dir, uuid)?;
+                replace_file(&path, &replicated)?;
+            }
+        }
         flagged += 1;
     }
     Ok(flagged)
@@ -489,6 +571,9 @@ pub struct ByHand {
     pub converting: Arc<AtomicBool>,
     /// Asks for the server to be stopped and started again.
     pub restart: Arc<Notify>,
+    /// True on a server with no `MOVE` for users and roles (before 23.8):
+    /// the start that registers the databases moves them too (access.rs).
+    pub moves_access: bool,
 }
 
 pub struct Reconciler {
@@ -650,6 +735,13 @@ impl Reconciler {
             bail!("tables are still converting");
         }
         if registration::is_pending(&by_hand.data_dir) {
+            if by_hand.moves_access {
+                // Before the databases: a failure here is tried again at the
+                // next pass, while this start can still write to Keeper.
+                crate::access::move_by_hand(&self.client, &by_hand.data_dir)
+                    .await
+                    .context("cannot move the users and roles of the volume to Keeper")?;
+            }
             for database in databases {
                 info!(database, "registering the database in Keeper");
                 registration::register(&self.client, &by_hand.data_dir, database, &self.config.interserver_host)
@@ -832,6 +924,93 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_engine_gets_the_prefix_and_the_keeper_arguments() {
+        let replicated = |engine: &str| {
+            replicated_table(&format!("ATTACH TABLE _ UUID 'x'\n(\n    `id` UInt64\n)\n{engine}\nORDER BY id\n"))
+                .map(|sql| sql.and_then(|sql| sql.lines().find(|l| l.starts_with("ENGINE = ")).map(str::to_string)))
+        };
+        assert_eq!(
+            replicated("ENGINE = MergeTree").unwrap(),
+            Some("ENGINE = ReplicatedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')".into())
+        );
+        assert_eq!(
+            replicated("ENGINE = MergeTree()").unwrap(),
+            Some("ENGINE = ReplicatedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')".into())
+        );
+        assert_eq!(
+            replicated("ENGINE = ReplacingMergeTree(ver)").unwrap(),
+            Some("ENGINE = ReplicatedReplacingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', ver)".into())
+        );
+        assert_eq!(
+            replicated("ENGINE = SummingMergeTree((a, b))").unwrap(),
+            Some("ENGINE = ReplicatedSummingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', (a, b))".into())
+        );
+        assert_eq!(replicated("ENGINE = ReplicatedMergeTree('/p', '{replica}')").unwrap(), None);
+        assert_eq!(replicated("ENGINE = Log").unwrap(), None);
+        assert!(replicated("ENGINE = Odd_MergeTree(x)").is_err());
+        assert_eq!(
+            replicated_table("ATTACH MATERIALIZED VIEW _ UUID 'a' TO INNER UUID 'b'\n(\n)\nENGINE = SummingMergeTree\nORDER BY k\n").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_rewrite_and_the_way_back_are_each_others_inverse() {
+        for engine in ["ENGINE = MergeTree()", "ENGINE = ReplacingMergeTree(ver)", "ENGINE = SummingMergeTree((a, b))"] {
+            let plain = format!("ATTACH TABLE _ UUID 'x'\n(\n    `id` UInt64\n)\n{engine}\nORDER BY id\n");
+            let replicated = replicated_table(&plain).unwrap().unwrap();
+            assert_eq!(plain_engine(&replicated).unwrap(), Some(plain));
+        }
+    }
+
+    #[test]
+    fn only_a_server_from_24_2_is_left_the_conversion() {
+        assert_eq!(TableConversion::for_release(Some((24, 2))), TableConversion::Flag);
+        assert_eq!(TableConversion::for_release(Some((26, 11))), TableConversion::Flag);
+        assert_eq!(TableConversion::for_release(None), TableConversion::Flag);
+        assert_eq!(TableConversion::for_release(Some((24, 1))), TableConversion::Rewrite);
+        assert_eq!(TableConversion::for_release(Some((23, 3))), TableConversion::Rewrite);
+    }
+
+    #[test]
+    fn before_the_flag_a_standalone_volume_gets_its_engines_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let uuid = "3882fe35-3115-4cc7-abff-826077fd6958";
+        std::fs::create_dir_all(data.join("metadata/app")).unwrap();
+        std::fs::create_dir_all(data.join("store/388").join(uuid).join("detached/mine")).unwrap();
+        std::fs::write(
+            data.join("metadata/app.sql"),
+            "ATTACH DATABASE _ UUID 'a550663f-5c5c-4d86-8270-306ea676d8c9'\nENGINE = Atomic\n",
+        )
+        .unwrap();
+        std::fs::write(data.join("metadata/app/events.sql"), TABLE).unwrap();
+        std::fs::write(data.join("metadata/app/small.sql"), "ATTACH TABLE _ UUID 'x'\nENGINE = Log\n").unwrap();
+
+        assert_eq!(convert_offline(data, TableConversion::Rewrite).unwrap(), vec!["app"]);
+
+        let events = std::fs::read_to_string(data.join("metadata/app/events.sql")).unwrap();
+        assert!(events.contains(
+            "\nENGINE = ReplicatedReplacingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')\n"
+        ));
+        assert!(events.starts_with(&format!("ATTACH TABLE _ UUID '{uuid}'")));
+        assert!(!data.join("store/388").join(uuid).join(CONVERT_FLAG).exists());
+        // Recorded for conversion.rs, with what was in detached/ before.
+        let recorded = conversion::read(data);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].uuid, uuid);
+        assert!(recorded[0].kept.contains("mine"));
+        assert_eq!(
+            std::fs::read_to_string(data.join("metadata/app/small.sql")).unwrap(),
+            "ATTACH TABLE _ UUID 'x'\nENGINE = Log\n"
+        );
+        assert!(convert_offline(data, TableConversion::Rewrite).unwrap().is_empty());
+        // The way back gives the table its plain engine again.
+        assert_eq!(revert_offline(data).unwrap(), vec!["app"]);
+        assert!(std::fs::read_to_string(data.join("metadata/app/events.sql")).unwrap().contains("\nENGINE = ReplacingMergeTree()\n"));
+    }
+
+    #[test]
     fn a_replicated_volume_is_made_standalone_again() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
@@ -906,7 +1085,7 @@ mod tests {
         std::fs::write(data.join("metadata/app/events.sql"), TABLE).unwrap();
         std::fs::write(data.join("metadata/app/small.sql"), "ATTACH TABLE _ UUID 'x'\nENGINE = Log\n").unwrap();
 
-        assert_eq!(convert_offline(data).unwrap(), vec!["app"]);
+        assert_eq!(convert_offline(data, TableConversion::Flag).unwrap(), vec!["app"]);
 
         let app = std::fs::read_to_string(data.join("metadata/app.sql")).unwrap();
         assert!(app.contains("UUID 'a550663f-5c5c-4d86-8270-306ea676d8c9'"));
@@ -919,7 +1098,7 @@ mod tests {
             assert_eq!(sql, atomic);
         }
         // A second start finds nothing left to do.
-        assert!(convert_offline(data).unwrap().is_empty());
+        assert!(convert_offline(data, TableConversion::Flag).unwrap().is_empty());
     }
 
     #[test]

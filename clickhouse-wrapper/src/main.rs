@@ -120,7 +120,10 @@ async fn run_server(args: &[String]) -> Result<()> {
     // replica a converted database would have nobody to register it.
     match &config.replication {
         Some(replication) if !replication.join_only => {
-            let declared = replication::convert_offline(&config.data_dir)?;
+            let declared = replication::convert_offline(
+                &config.data_dir,
+                replication::TableConversion::for_release(release),
+            )?;
             if !declared.is_empty() && !registers_itself {
                 registration::mark_pending(&config.data_dir)?;
             }
@@ -130,6 +133,7 @@ async fn run_server(args: &[String]) -> Result<()> {
         // load without Keeper, so the volume goes back to standalone.
         None => {
             replication::revert_offline(&config.data_dir)?;
+            access::forget_moved(&config.data_dir)?;
             access::restore_offline(&config.data_dir)?;
             registration::clear_pending(&config.data_dir)?;
         }
@@ -177,9 +181,15 @@ async fn run_server(args: &[String]) -> Result<()> {
             config.data_dir.clone(),
             tls.clone(),
             cluster,
-            |files| {
-                if let Err(e) = server_config::write_client(files) {
-                    error!(error = %format!("{e:#}"), "could not point the client at the cluster's CA");
+            {
+                let config_d = config.config_d.clone();
+                move |files| {
+                    if let Err(e) = server_config::write_client(files) {
+                        error!(error = %format!("{e:#}"), "could not point the client at the cluster's CA");
+                    }
+                    if let Err(e) = server_config::reread_certificate(&config_d, release) {
+                        error!(error = %format!("{e:#}"), "the server may still serve its old certificate");
+                    }
                 }
             },
         ));
@@ -194,11 +204,14 @@ async fn run_server(args: &[String]) -> Result<()> {
             data_dir: config.data_dir.clone(),
             converting: converting.clone(),
             restart: restart.clone(),
+            moves_access: !access::moved_by_statement(release),
         });
         let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state.clone(), by_hand);
         tokio::spawn(reconciler.run_forever());
         let client = client::Client::new(config.http_port, &replication.user, &replication.password);
-        tokio::spawn(access::Keeper::new(client, &config.data_dir).run_forever());
+        tokio::spawn(
+            access::Keeper::new(client, &config.data_dir, access::moved_by_statement(release)).run_forever(),
+        );
     }
 
     if !unfinished.is_empty() {
@@ -209,6 +222,10 @@ async fn run_server(args: &[String]) -> Result<()> {
 
     let mut signals = process_manager::Signals::new()?;
     loop {
+        if config.replication.is_some() {
+            // What the start before this one wrote to Keeper by hand.
+            access::drop_moved(&config.data_dir)?;
+        }
         let child = process_manager::spawn_server(args, config.replication.is_some())?;
         if let Some(pid) = child.id() {
             state.child_pid.store(pid as i32, Ordering::Relaxed);

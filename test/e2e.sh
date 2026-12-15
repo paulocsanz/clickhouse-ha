@@ -60,8 +60,11 @@ wait_healthy() { # wait_healthy <container>
 	return 1
 }
 
+# Every client call unsets CLICKHOUSE_PASSWORD first: the client of 23.3 takes
+# the password from that variable of the container over its own --password, so
+# a wrong password, or another user's, would log in as the default user's.
 query() { # query <container> <password> <sql>
-	docker exec "$1" clickhouse-client --user default --password "$2" --query "$3"
+	docker exec "$1" env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password "$2" --query "$3"
 }
 
 ttl_days() { # ttl_days <container> <password> <system table>: the days of its TTL, empty without one
@@ -74,8 +77,17 @@ release() { # release <container> <password>: 2508 for 25.8.33.6
 	query "$1" "$2" "SELECT toUInt32(splitByChar('.', version())[1]) * 100 + toUInt32(splitByChar('.', version())[2])"
 }
 
+# The upstream entrypoint of a few releases (23.3.22, 23.12.6, 24.1.8) takes a
+# fresh volume for one that holds a database and creates no CLICKHOUSE_DB: its
+# own inverted check, there without the wrapper too. The suite then makes the
+# database itself, as an owner of such a server had to.
+upstream_skips_init() { # upstream_skips_init <container>: at its first start on a fresh volume
+	# grep -c reads the whole log: with pipefail, grep -q would end the pipe early and fail it.
+	[ "$(docker logs "$1" 2>&1 | grep -c 'appears to contain a database; Skipping initialization')" != 0 ]
+}
+
 reads_as() { # reads_as <container> <user> <password>: the rows of app.t that user sees
-	docker exec "$1" clickhouse-client --user "$2" --password "$3" --query "SELECT count() FROM app.t" 2>/dev/null
+	docker exec "$1" env -u CLICKHOUSE_PASSWORD clickhouse-client --user "$2" --password "$3" --query "SELECT count() FROM app.t" 2>/dev/null
 }
 
 fingerprint() { # fingerprint <container> <file>
@@ -101,9 +113,15 @@ check "/health answers 200" wait_healthy "$A"
 [ "$(docker exec "$A" wget -qO- http://127.0.0.1:8080/role)" = '{"role":"primary"}' ] &&
 	pass "/role answers primary" || fail "/role answers primary"
 [ "$(query "$A" "$PASSWORD" "SELECT 1")" = "1" ] && pass "the password works" || fail "the password works"
-check "a wrong password is refused" bash -c "! docker exec $A clickhouse-client --user default --password wrong --query 'SELECT 1'"
-check "an empty password is refused" bash -c "! docker exec $A clickhouse-client --user default --password '' --query 'SELECT 1'"
-[ "$(query "$A" "$PASSWORD" "EXISTS DATABASE app")" = "1" ] && pass "CLICKHOUSE_DB is created" || fail "CLICKHOUSE_DB is created"
+check "a wrong password is refused" bash -c "! docker exec $A env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password wrong --query 'SELECT 1'"
+check "an empty password is refused" bash -c "! docker exec $A env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password '' --query 'SELECT 1'"
+if upstream_skips_init "$A"; then
+	query "$A" "$PASSWORD" "CREATE DATABASE app" &&
+		pass "upstream's entrypoint of this release makes no CLICKHOUSE_DB on a fresh volume: made by hand" ||
+		fail "upstream's entrypoint of this release makes no CLICKHOUSE_DB on a fresh volume: made by hand"
+else
+	[ "$(query "$A" "$PASSWORD" "EXISTS DATABASE app")" = "1" ] && pass "CLICKHOUSE_DB is created" || fail "CLICKHOUSE_DB is created"
+fi
 query "$A" "$PASSWORD" "CREATE TABLE app.t (id UInt64) ENGINE = MergeTree ORDER BY id"
 query "$A" "$PASSWORD" "INSERT INTO app.t SELECT number FROM numbers(1000)"
 query "$A" "$PASSWORD" "CREATE USER reader IDENTIFIED BY 'reader-pass-1'" &&
@@ -130,15 +148,15 @@ check "HTTPS on 8443 verifies against the CA on the volume" \
 check "the certificate covers the private domain" \
 	bash -c "docker exec $A openssl x509 -noout -ext subjectAltName -in $TLS/server.crt | grep -q 'DNS:clickhouse.railway.internal'"
 check "the native TLS port takes queries" \
-	docker exec "$A" clickhouse-client --secure --port 9440 --host localhost \
+	docker exec "$A" env -u CLICKHOUSE_PASSWORD clickhouse-client --secure --port 9440 --host localhost \
 	--accept-invalid-certificate --user default --password "$PASSWORD" --query "SELECT 1"
 check "the server key is not world-readable" \
 	bash -c "[ \"\$(docker exec $A stat -c %a $TLS/server.key)\" = 600 ]"
 # With CLICKHOUSE_HOST set, as the template sets it, the client goes to that
 # host and tries TLS first.
-[ "$(docker exec -e CLICKHOUSE_HOST=clickhouse.railway.internal "$A" clickhouse-client \
+[ "$(docker exec -e CLICKHOUSE_HOST=clickhouse.railway.internal "$A" env -u CLICKHOUSE_PASSWORD clickhouse-client \
 	--user default --password "$PASSWORD" --query "SELECT 1")" = "1" ] &&
-	! docker logs "$A" 2>&1 | grep -q 'alert unknown ca' &&
+	[ "$(docker logs "$A" 2>&1 | grep -c 'alert unknown ca')" = 0 ] &&
 	pass "clickhouse-client in the container trusts the certificate" ||
 	fail "clickhouse-client in the container trusts the certificate"
 CA_BEFORE=$(fingerprint "$A" ca.crt)
@@ -155,7 +173,7 @@ start "$PREFIX-b" "$VOLUME" -e "CLICKHOUSE_PASSWORD=$ROTATED" \
 B="$PREFIX-b"
 check "/health answers 200" wait_healthy "$B"
 [ "$(query "$B" "$ROTATED" "SELECT count() FROM app.t")" = "1000" ] && pass "data survives, the new password works" || fail "data survives, the new password works"
-check "the old password is refused" bash -c "! docker exec $B clickhouse-client --user default --password $PASSWORD --query 'SELECT 1'"
+check "the old password is refused" bash -c "! docker exec $B env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password $PASSWORD --query 'SELECT 1'"
 [ "$(fingerprint "$B" ca.crt)" = "$CA_BEFORE" ] && pass "the CA is kept" || fail "the CA is kept"
 [ "$(fingerprint "$B" server.crt)" != "$CERT_BEFORE" ] && pass "a new domain reissues the server certificate" || fail "a new domain reissues the server certificate"
 check "the reissued certificate covers the proxy domain and still verifies" \
@@ -226,7 +244,7 @@ docker logs "$D" 2>&1 | grep 'Failed to flush system log\|"level":"error"' | gre
 # The same server was started with CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0. Asked
 # last: the refusal is an error in its log.
 check "user management the operator turned off stays off" bash -c \
-	"docker exec $D clickhouse-client --user default --password $PASSWORD --query \"CREATE USER nobody IDENTIFIED BY 'nobody-pass-1'\" 2>&1 | grep -q 'Not enough privileges'"
+	"docker exec $D env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password $PASSWORD --query \"CREATE USER nobody IDENTIFIED BY 'nobody-pass-1'\" 2>&1 | grep -q 'Not enough privileges'"
 
 echo "== another retention on the same volume"
 docker stop -t 60 "$D" >/dev/null
@@ -311,9 +329,15 @@ for template in clickhouse clickhouse-ha; do
 		pass "$template.json: the eleven high-volume log tables are not written" ||
 		fail "$template.json: the eleven high-volume log tables are not written"
 	KEPT=777
+	# A table the template's XML does not name: backup_log where upstream's
+	# configuration declares it, crash_log before. 23.3 creates a log table at
+	# its first row, not at the flush, and crash_log has none: nothing to read
+	# there ("the log tables it does not name keep the retention" covers it).
+	UNNAMED=backup_log
+	docker exec "$T" grep -q '<backup_log>' /etc/clickhouse-server/config.xml || UNNAMED=crash_log
 	[ "$(release "$T" "$PASSWORD")" -lt 2407 ] && KEPT=77
 	[ "$(ttl_days "$T" "$PASSWORD" query_log)$(ttl_days "$T" "$PASSWORD" part_log)$(ttl_days "$T" "$PASSWORD" error_log)" = "$KEPT" ] &&
-		[ "$(ttl_days "$T" "$PASSWORD" backup_log)" = "7" ] &&
+		{ [ "$(ttl_days "$T" "$PASSWORD" "$UNNAMED")" = "7" ] || [ "$(query "$T" "$PASSWORD" "EXISTS TABLE system.$UNNAMED")" = "0" ]; } &&
 		pass "$template.json: the tables it keeps, named in the XML or not, hold the days" ||
 		fail "$template.json: the tables it keeps, named in the XML or not, hold the days"
 	docker rm -f "$T" >/dev/null

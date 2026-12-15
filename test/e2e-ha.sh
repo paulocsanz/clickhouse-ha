@@ -85,6 +85,15 @@ replica() { # replica <name> [docker run args...]: a server with replication on
 		-e "RAILWAY_SERVICE_ID=id-$name" -e "CLICKHOUSE_TLS_EXTRA_HOSTNAMES=$EDGE" "$@"
 }
 
+# The upstream entrypoint of a few releases (23.3.22, 23.12.6, 24.1.8) takes a
+# fresh volume for one that holds a database and creates no CLICKHOUSE_DB: its
+# own inverted check, there without the wrapper too. The suite then makes the
+# database itself, as an owner of such a server had to.
+upstream_skips_init() { # upstream_skips_init <container>: at its first start on a fresh volume
+	# grep -c reads the whole log: with pipefail, grep -q would end the pipe early and fail it.
+	[ "$(docker logs "$1" 2>&1 | grep -c 'appears to contain a database; Skipping initialization')" != 0 ]
+}
+
 http_status() { # http_status <container> <url>
 	docker exec "$1" wget -qO /dev/null -S "$2" 2>&1 | awk '/^  HTTP\//{code=$2} END{print code}'
 }
@@ -99,8 +108,11 @@ wait_healthy() { # wait_healthy <container> [seconds]
 	return 1
 }
 
+# Every client call unsets CLICKHOUSE_PASSWORD first: the client of 23.3 takes
+# the password from that variable of the container over its own --password, so
+# a wrong password, or another user's, would log in as the default user's.
 query() { # query <container> <sql>: on that node itself, not through CLICKHOUSE_HOST
-	docker exec "$1" clickhouse-client --host localhost --user default --password "$PASSWORD" --query "$2"
+	docker exec "$1" env -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user default --password "$PASSWORD" --query "$2"
 }
 
 eventually() { # eventually <seconds> <command...>: until it prints something truthy
@@ -122,11 +134,12 @@ table_is_gone() { # table_is_gone <container> <table>
 }
 
 reads_as() { # reads_as <container> <user> <password>: that user logs in there and reads app.events
-	[ "$(docker exec "$1" clickhouse-client --host localhost --user "$2" --password "$3" --query "SELECT count() > 0 FROM app.events" 2>/dev/null)" = 1 ]
+	[ "$(docker exec "$1" env -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user "$2" --password "$3" --query "SELECT count() > 0 FROM app.events" 2>/dev/null)" = 1 ]
 }
 
 users_in() { # users_in <container> <storage>: the users that storage holds there
-	query "$1" "SELECT name FROM system.users WHERE storage = '$2' ORDER BY name" | paste -sd, -
+	# Before 23.8 the server names its directory with a space.
+	query "$1" "SELECT name FROM system.users WHERE replaceAll(storage, ' ', '_') = '$2' ORDER BY name" | paste -sd, -
 }
 
 TLS_DIR=/var/lib/clickhouse/railway-tls
@@ -183,10 +196,21 @@ database_cluster_resolves() { # database_cluster_resolves <container>
 	[ "$(release "$1")" -ge 2510 ]
 }
 
-# Up to 25.11 the image declares all_replicas; from 25.12 the server no longer
-# re-reads that list, and the database's own cluster is the one to query.
+# From 24.1 to 25.11 the image declares all_replicas. Before, its discovery
+# takes no secret and the other replicas refuse the query; from 25.12 the
+# server no longer re-reads that list, and the database's own cluster is the
+# one to query.
 declares_all_replicas() { # declares_all_replicas <container>
-	[ "$(release "$1")" -le 2511 ]
+	local release
+	release=$(release "$1")
+	[ "$release" -ge 2401 ] && [ "$release" -le 2511 ]
+}
+
+# Before 24.1 no cluster reaches every replica: all_replicas is not declared
+# and the database's own cluster has no secret (see above).
+one_query_reaches() { # one_query_reaches <description> <seconds> <container> <replica ids>
+	[ -n "$EVERY_REPLICA" ] || return 0
+	check "$1" eventually "$2" answer "$3" "$EVERY_REPLICA" "$4"
 }
 
 echo "== keeper ensemble"
@@ -196,13 +220,15 @@ keeper "$K3"
 for k in "$K1" "$K2" "$K3"; do check "$k: /health answers 200" wait_healthy "$k" 60; done
 is "one node leads" "$(for k in "$K1" "$K2" "$K3"; do docker exec "$k" bash -c 'exec 3<>/dev/tcp/127.0.0.1/9181; printf mntr >&3; cat <&3' | grep -c 'zk_server_state.leader'; done | paste -sd+ - | bc)" "1"
 keeper_log=$(docker logs "$K1" 2>&1)
-grep -q '"level":"info","logger":"Application","message":"Starting ClickHouse Keeper' <<<"$keeper_log" &&
+# Before 24 the line that announces the start carries no logger.
+grep -Eq '"level":"info",("logger":"Application",)?"message":"Starting ClickHouse Keeper' <<<"$keeper_log" &&
 	pass "keeper lines reach the log as level and message" ||
 	fail "keeper lines reach the log as level and message"
 
 echo "== a standalone server with data"
 run "$S1" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_DB=app
 check "/health answers 200" wait_healthy "$S1"
+upstream_skips_init "$S1" && query "$S1" "CREATE DATABASE app"
 query "$S1" "CREATE TABLE app.events (id UInt64, v String) ENGINE = MergeTree ORDER BY id"
 query "$S1" "INSERT INTO app.events SELECT number, 'before' FROM numbers(100000)"
 query "$S1" "CREATE TABLE app.latest (id UInt64, v String) ENGINE = ReplacingMergeTree ORDER BY id"
@@ -247,9 +273,9 @@ is "the default database is replicated too" "$(query "$S1" "SELECT engine FROM s
 is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
 is "the replica is named after the service id" "$(query "$S1" "SELECT DISTINCT replica_name FROM system.replicas")" "id-$S1"
 check "a table that would not replicate is refused" \
-	bash -c "docker exec $S1 clickhouse-client --host localhost --password $PASSWORD --query 'CREATE TABLE app.plain (x UInt8) ENGINE = MergeTree ORDER BY x' 2>&1 | grep -q 'are allowed in a Replicated database'"
+	bash -c "docker exec $S1 env -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --password $PASSWORD --query 'CREATE TABLE app.plain (x UInt8) ENGINE = MergeTree ORDER BY x' 2>&1 | grep -q 'are allowed in a Replicated database'"
 check "the user made while standalone moves to Keeper" eventually 30 \
-	bash -c "[ \"\$(docker exec $S1 clickhouse-client --host localhost --password $PASSWORD --query \"SELECT storage FROM system.users WHERE name = 'analyst'\")\" = replicated ]"
+	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --password $PASSWORD --query \"SELECT storage FROM system.users WHERE name = 'analyst'\")\" = replicated ]"
 check "and still reads through its role" reads_as "$S1" analyst analyst-pass-1
 docker exec "$S1" stat -c '%a %U' /etc/clickhouse-server/config.d/railway.xml | grep -q '^640 clickhouse$' &&
 	pass "the drop-in with the cluster credentials is not world-readable" ||
@@ -275,10 +301,10 @@ query "$S2" "INSERT INTO app.events SELECT number + 1000000, 'from-s2' FROM numb
 check "a write on the new replica reaches the first" eventually 30 count_is "$S1" app.events 100007
 query "$S2" "CREATE TABLE app.created_on_s2 (x UInt8) ENGINE = ReplicatedMergeTree ORDER BY x" >/dev/null
 check "a table created on one replica appears on the other" eventually 30 \
-	bash -c "[ \"\$(docker exec $S1 clickhouse-client --host localhost --password $PASSWORD --query \"EXISTS TABLE app.created_on_s2\")\" = 1 ]"
+	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --password $PASSWORD --query \"EXISTS TABLE app.created_on_s2\")\" = 1 ]"
 query "$S1" "CREATE DATABASE later ENGINE = Replicated('/clickhouse/databases/later', '{shard}', '{replica}')"
 check "a database created on one replica appears on the other" eventually 45 \
-	bash -c "[ \"\$(docker exec $S2 clickhouse-client --host localhost --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'later'\")\" = Replicated ]"
+	bash -c "[ \"\$(docker exec $S2 env -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'later'\")\" = Replicated ]"
 
 echo "== one query on every replica"
 is "the container's hostname is not the name the others reach it at" "$(query "$S2" "SELECT hostName()")" "c-s2"
@@ -295,6 +321,12 @@ if declares_all_replicas "$S1"; then
 	check "asked on the other replica too" eventually 30 answer "$S2" all_replicas "id-$S1,id-$S2"
 	is "it lists them by the name the others reach them at" \
 		"$(query "$S1" "SELECT host_name FROM system.clusters WHERE cluster = 'all_replicas' ORDER BY host_name" | paste -sd, -)" "$S1,$S2"
+elif [ "$(release "$S1")" -lt 2401 ]; then
+	EVERY_REPLICA=
+	is "before 24.1 all_replicas is not declared" \
+		"$(query "$S1" "SELECT count() FROM system.clusters WHERE cluster = 'all_replicas'")" "0"
+	is "nor is the switch for it set" \
+		"$(docker exec "$S1" grep -c allow_experimental_cluster_discovery /etc/clickhouse-server/config.d/railway.xml)" "0"
 else
 	EVERY_REPLICA=app
 	is "from 25.12 all_replicas is not declared" \
@@ -302,7 +334,7 @@ else
 	is "nor is the switch for it set" \
 		"$(docker exec "$S1" grep -c allow_experimental_cluster_discovery /etc/clickhouse-server/config.d/railway.xml)" "0"
 fi
-is "the query runs there as the user who sent it" \
+[ -n "$EVERY_REPLICA" ] && is "the query runs there as the user who sent it" \
 	"$(query "$S1" "SELECT DISTINCT currentUser() FROM clusterAllReplicas('$EVERY_REPLICA', system.one)")" "default"
 if database_cluster_resolves "$S1"; then
 	is "the database's own cluster answers one row per replica" "$(replicas_of "$S1" app)" "id-$S1,id-$S2"
@@ -344,14 +376,28 @@ echo "== keeper holds the cluster's nodes for the replicas alone"
 keeper_client() { # keeper_client <query> [client args...]: from the second replica, against the first Keeper
 	local q=$1
 	shift
-	docker exec "$S2" clickhouse-keeper-client -h "$K1" -p 9181 "$@" -q "$q" 2>&1
+	if [ -n "$KEEPER_CLIENT_IMAGE" ]; then
+		docker run --rm --label "$LABEL" --network "$NETWORK" --entrypoint clickhouse-keeper-client \
+			"$KEEPER_CLIENT_IMAGE" -h "$K1" -p 9181 "$@" -q "$q" 2>&1
+	else
+		docker exec "$S2" clickhouse-keeper-client -h "$K1" -p 9181 "$@" -q "$q" 2>&1
+	fi
 }
+# 23.3 and 23.4 ship no clickhouse-keeper-client: there upstream's own of 23.8
+# asks, from a container of its own on the same network.
+KEEPER_CLIENT_IMAGE=
+docker exec "$S2" sh -c 'command -v clickhouse-keeper-client' >/dev/null 2>&1 ||
+	KEEPER_CLIENT_IMAGE=clickhouse/clickhouse-server:23.8
 grep -q 'Not authenticated' <<<"$(keeper_client "ls '/clickhouse'")" &&
 	pass "a session with no identity cannot list them" || fail "a session with no identity cannot list them"
-grep -q 'Not authenticated' <<<"$(keeper_client "create '/clickhouse/intruder' 'x'")" &&
+# Quoted, then in bare words: the client of 23.x does not read two quoted
+# arguments in a row, and a newer one does not read a bare path.
+{ grep -q 'Not authenticated' <<<"$(keeper_client "create '/clickhouse/intruder' 'x'")" ||
+	grep -q 'Not authenticated' <<<"$(keeper_client "create /clickhouse/intruder x")"; } &&
+	[ "$(query "$S1" "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse' AND name = 'intruder'")" = "0" ] &&
 	pass "nor write next to them" || fail "nor write next to them"
 # The client of an older release takes no identity.
-if docker exec "$S2" clickhouse-keeper-client --help 2>&1 | grep -q -- '--identity'; then
+if [ "$(docker exec "$S2" clickhouse-keeper-client --help 2>&1 | grep -c -- '--identity')" != 0 ]; then
 	grep -q 'Not authenticated' <<<"$(keeper_client "ls '/clickhouse'" --identity clickhouse:wrong)" &&
 		pass "nor does a wrong secret" || fail "nor does a wrong secret"
 	grep -q 'databases' <<<"$(keeper_client "ls '/clickhouse'" --identity clickhouse:e2e-keeper)" &&
@@ -371,7 +417,7 @@ docker exec "$S2" cat "$TLS_DIR/server.crt" | docker exec -i "$S1" openssl verif
 check "what it serves over HTTPS verifies against that CA" served_verifies "$S1" ca.crt "$S2" 8443
 check "and on the native TLS port" served_verifies "$S1" ca.crt "$S2" 9440
 check "its own client trusts it over TLS" \
-	docker exec "$S2" clickhouse-client --host "$S2" --port 9440 --secure --user default --password "$PASSWORD" --query "SELECT 1"
+	docker exec "$S2" env -u CLICKHOUSE_PASSWORD clickhouse-client --host "$S2" --port 9440 --secure --user default --password "$PASSWORD" --query "SELECT 1"
 TOKEN=$(printf 'railway-clickhouse-ca:e2e-interserver' | openssl dgst -sha256 -r | cut -d' ' -f1)
 is "a signing request with no secret is refused" "$(sign_status '{}')" "401"
 is "and so is one with a wrong secret" "$(sign_status '{}' --header 'Authorization: Bearer wrong')" "401"
@@ -407,9 +453,9 @@ edge_answers() { # edge_answers <sql> <expected>
 }
 check "a query through the edge answers" eventually 30 edge_answers "SELECT count() FROM app.events" 100007
 is "the edge sends clients to the first replica" "$(through_edge "SELECT getMacro('replica')")" "id-$S1"
-is "one query through the edge reaches every replica" "$(through_edge "SELECT count() FROM clusterAllReplicas('$EVERY_REPLICA', system.one)")" "2"
+[ -n "$EVERY_REPLICA" ] && is "one query through the edge reaches every replica" "$(through_edge "SELECT count() FROM clusterAllReplicas('$EVERY_REPLICA', system.one)")" "2"
 check "the native port works through the edge" \
-	docker exec "$S2" clickhouse-client --host "$EDGE" --port 9000 --user default --password "$PASSWORD" --query "SELECT 1"
+	docker exec "$S2" env -u CLICKHOUSE_PASSWORD clickhouse-client --host "$EDGE" --port 9000 --user default --password "$PASSWORD" --query "SELECT 1"
 check "TLS through the edge matches the certificate" \
 	docker exec "$S1" wget -qO- --ca-certificate=/var/lib/clickhouse/railway-tls/ca.crt "https://$EDGE:8443/ping"
 
@@ -435,7 +481,7 @@ check "TLS through the edge verifies against the same CA on the other replica" e
 docker start "$S1" >/dev/null
 check "it comes back healthy" wait_healthy "$S1"
 check "and catches up" eventually 30 count_is "$S1" app.events 100012
-check "one query reaches it again" eventually 30 answer "$S2" "$EVERY_REPLICA" "id-$S1,id-$S2"
+one_query_reaches "one query reaches it again" 30 "$S2" "id-$S1,id-$S2"
 is "its CA is the same after the restart" "$(fingerprint "$S1" ca.crt)" "$CA"
 is "the second start converted nothing more" "$(docker logs "$S1" 2>&1 | grep -c 'database declared replicated')" "2"
 
@@ -451,8 +497,8 @@ member "$S3"
 check "/health answers 200" wait_healthy "$S3"
 check "it has every row" eventually 60 count_is "$S3" app.events 100015
 is "the three are one cluster" "$(query "$S3" "SELECT count() FROM system.clusters WHERE cluster = 'app'")" "3"
-check "one query answers one row for each of the three" eventually 30 answer "$S1" "$EVERY_REPLICA" "id-$S1,id-$S2,id-$S3"
-check "asked on the new replica too" eventually 30 answer "$S3" "$EVERY_REPLICA" "id-$S1,id-$S2,id-$S3"
+one_query_reaches "one query answers one row for each of the three" 30 "$S1" "id-$S1,id-$S2,id-$S3"
+one_query_reaches "asked on the new replica too" 30 "$S3" "id-$S1,id-$S2,id-$S3"
 if database_cluster_resolves "$S3"; then
 	is "and so does the database's own cluster" "$(replicas_of "$S3" app)" "id-$S1,id-$S2,id-$S3"
 fi
@@ -470,7 +516,7 @@ query "$S3" "INSERT INTO app.after_deploy VALUES (1), (2)"
 check "a table made on it reaches the others" eventually 30 count_is "$S1" app.after_deploy 2
 query "$S1" "DROP TABLE app.after_deploy SYNC" >/dev/null
 check "and one dropped on another leaves it" eventually 30 table_is_gone "$S3" app.after_deploy
-check "one query still answers one row for each of the three" eventually 30 answer "$S1" "$EVERY_REPLICA" "id-$S1,id-$S2,id-$S3"
+one_query_reaches "one query still answers one row for each of the three" 30 "$S1" "id-$S1,id-$S2,id-$S3"
 
 S2_LOG=$(docker logs "$S2" 2>&1)
 is "the edge's probes leave no error in a replica's log" "$(grep -c 'Broken pipe' <<<"$S2_LOG" || true)" "0"
@@ -493,7 +539,7 @@ is "the CA it holds as the cluster's is the first replica's" "$(fingerprint "$S4
 [ "$(($(started_at "$S4") - S4_STARTED))" -le 2 ] &&
 	pass "its server was not restarted for it" || fail "its server was not restarted for it"
 check "its own client trusts the new certificate" \
-	docker exec "$S4" clickhouse-client --host "$S4" --port 9440 --secure --user default --password "$PASSWORD" --query "SELECT 1"
+	docker exec "$S4" env -u CLICKHOUSE_PASSWORD clickhouse-client --host "$S4" --port 9440 --secure --user default --password "$PASSWORD" --query "SELECT 1"
 S4_LOG=$(docker logs "$S4" 2>&1)
 [ "$(grep -c '"logger":"CertificateReloader","message":"Reloaded certificate' <<<"$S4_LOG")" -ge 2 ] &&
 	pass "the server reloaded the certificate by itself" || fail "the server reloaded the certificate by itself"
@@ -562,7 +608,7 @@ is "both hold the database, replicated" "$(for s in "$S1" "$S2"; do query "$s" "
 query "$S2" "CREATE TABLE app.t (x UInt8) ENGINE = ReplicatedMergeTree ORDER BY x" >/dev/null
 query "$S2" "INSERT INTO app.t VALUES (1), (2), (3)"
 check "rows written on one reach the other" eventually 30 count_is "$S1" app.t 3
-check "one query reaches both" eventually 30 answer "$S2" "$EVERY_REPLICA" "id-$S1,id-$S2"
+one_query_reaches "one query reaches both" 30 "$S2" "id-$S1,id-$S2"
 if database_cluster_resolves "$S1"; then
 	is "and through the database's own cluster" "$(replicas_of "$S1" app)" "id-$S1,id-$S2"
 fi
@@ -577,6 +623,7 @@ keeper "$K2"
 keeper "$K3"
 run "$S1" -e "CLICKHOUSE_PASSWORD=$PASSWORD" -e CLICKHOUSE_DB=app
 check "a standalone server is healthy" wait_healthy "$S1"
+upstream_skips_init "$S1" && query "$S1" "CREATE DATABASE app"
 query "$S1" "CREATE TABLE app.many (id UInt32, v String) ENGINE = MergeTree PARTITION BY id ORDER BY id"
 query "$S1" "INSERT INTO app.many SELECT number, 'x' FROM numbers(600) SETTINGS max_partitions_per_insert_block = 0"
 MANY_DIR=$(query "$S1" "SELECT data_paths[1] FROM system.tables WHERE database = 'app' AND name = 'many'")

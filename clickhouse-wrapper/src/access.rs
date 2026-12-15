@@ -14,7 +14,10 @@
 //!   is moved to Keeper with `MOVE ... TO replicated`, the statement
 //!   ClickHouse has for it. The entity keeps its id. The order is not free
 //!   (`KINDS`): the server strips, from what stays in a storage, every
-//!   mention of what leaves it.
+//!   mention of what leaves it. A server before 23.8 has no such statement:
+//!   there the wrapper writes each entity to Keeper itself (`move_by_hand`),
+//!   at the start that registers the databases (registration.rs), and takes
+//!   it out of the directory before the start that follows (`drop_moved`).
 //! - **A copy on the volume** of what Keeper holds. Keeper's storage has none
 //!   of its own, and replication can be turned off with the Keeper nodes
 //!   already gone.
@@ -26,7 +29,8 @@
 //!   lists are stale).
 
 use crate::client::Client;
-use anyhow::{Context, Result};
+use crate::registration::{children, create, escape_for_file_name, value};
+use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -42,6 +46,17 @@ const LOCAL_DIR: &str = "access";
 /// The copy of what Keeper holds, under the data directory.
 const COPY_DIR: &str = "railway-access";
 const REBUILD_MARK: &str = "need_rebuild_lists.mark";
+/// The first release with `MOVE ... TO <storage>`.
+const FIRST_RELEASE_WITH_MOVE: (u32, u32) = (23, 8);
+/// The ids `move_by_hand` wrote to Keeper and the directory still holds, one
+/// a line, under the data directory.
+const MOVED_LIST: &str = "railway-access-moved";
+
+/// Whether the server has a statement that moves an entity to Keeper. A
+/// release that cannot be read is taken for a current one.
+pub fn moved_by_statement(release: Option<(u32, u32)>) -> bool {
+    release.is_none_or(|release| release >= FIRST_RELEASE_WITH_MOVE)
+}
 
 /// The storages of a replica, in the order the server asks them: the users
 /// of the configuration files, Keeper, then the directory on the volume. A
@@ -228,20 +243,142 @@ pub fn restore_offline(data_dir: &Path) -> Result<usize> {
     Ok(written.len().saturating_sub(1))
 }
 
+/// Every entity of the directory on the volume for `move_by_hand`: the
+/// letter of its kind in Keeper, its id, its name in hex (a row policy's is
+/// its full name, as Keeper lists it). The directory was named with a space
+/// before 23.8.
+const LOCAL_BY_ID: &str = "\
+    SELECT 'P', toString(id), hex(name) FROM system.row_policies WHERE storage IN ('local directory', 'local_directory') \
+    UNION ALL SELECT 'Q', toString(id), hex(name) FROM system.quotas WHERE storage IN ('local directory', 'local_directory') \
+    UNION ALL SELECT 'U', toString(id), hex(name) FROM system.users WHERE storage IN ('local directory', 'local_directory') \
+    UNION ALL SELECT 'R', toString(id), hex(name) FROM system.roles WHERE storage IN ('local directory', 'local_directory') \
+    UNION ALL SELECT 'S', toString(id), hex(name) FROM system.settings_profiles WHERE storage IN ('local directory', 'local_directory') \
+    FORMAT TSV";
+
+/// What Keeper holds: the id of each entity and its definition.
+fn held_query() -> String {
+    format!("SELECT name, hex(value) FROM system.zookeeper WHERE path = '{KEEPER_PATH}/uuid' FORMAT TSV")
+}
+
+/// The answer to `LOCAL_BY_ID`: the node of the kind in Keeper, the id, the
+/// name. A line that cannot be read is an error, not a line to skip.
+pub fn local_by_id(answer: &str) -> Result<Vec<(String, String, String)>> {
+    answer
+        .lines()
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let parsed = (|| {
+                let kind = fields.next().filter(|kind| ["P", "Q", "U", "R", "S"].contains(kind))?;
+                let id = fields.next().filter(|id| is_uuid(id))?;
+                Some((format!("{KEEPER_PATH}/{kind}"), id.to_string(), unhex(fields.next()?)?))
+            })();
+            parsed.with_context(|| format!("cannot read the entity {line:?}"))
+        })
+        .collect()
+}
+
+/// On a server with no `MOVE` statement: write to Keeper what the directory
+/// on the volume holds, the way the server's own storage lays an entity out
+/// there (its definition under `uuid/<id>`, the text of its file, and its id
+/// under the node of its kind, by name). The id is kept, so what the entities
+/// say of each other holds. Needs a start that may write to Keeper through
+/// the server (registration.rs). The directory keeps its files until
+/// `drop_moved`: the server has them loaded.
+///
+/// An entity is left in the directory, with a warning, when Keeper has
+/// another under its name or its id. Returns how many are in Keeper now.
+pub async fn move_by_hand(client: &Client, data_dir: &Path) -> Result<usize> {
+    let local = local_by_id(&client.query(LOCAL_BY_ID).await?)?;
+    if local.is_empty() {
+        return Ok(0);
+    }
+    let held = entities(&client.query(&held_query()).await?);
+    let by_id = format!("{KEEPER_PATH}/uuid");
+    let mut moved = vec![];
+    for (kind, id, name) in &local {
+        let path = entity_file(&data_dir.join(LOCAL_DIR), id);
+        let definition =
+            std::fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+        match held.get(id) {
+            Some(theirs) if *theirs == definition => {}
+            Some(_) => {
+                warn!(name, "{LOCAL} keeps an entity Keeper holds another definition of");
+                continue;
+            }
+            None => {
+                let node = escape_for_file_name(name);
+                if children(client, kind).await?.contains(&node) {
+                    warn!(name, "{LOCAL} keeps an entity Keeper has another of the same name for");
+                    continue;
+                }
+                create(client, &[(&by_id, id, &definition), (kind, &node, id)]).await?;
+                if value(client, &by_id, id).await? != definition {
+                    bail!("the definition of {name} in Keeper is not the one on the volume");
+                }
+                info!(name, "written to the cluster's storage in Keeper");
+            }
+        }
+        moved.push(id.as_str());
+    }
+    let list = data_dir.join(MOVED_LIST);
+    std::fs::write(&list, moved.join("\n")).with_context(|| format!("failed to write {}", list.display()))?;
+    save_copy(data_dir, &entities(&client.query(&held_query()).await?))?;
+    Ok(moved.len())
+}
+
+/// Before a start with replication on: take out of the server's directory
+/// what `move_by_hand` wrote to Keeper, and tell the server to read the
+/// directory again. Returns how many files went.
+pub fn drop_moved(data_dir: &Path) -> Result<usize> {
+    let list = data_dir.join(MOVED_LIST);
+    let Ok(ids) = std::fs::read_to_string(&list) else {
+        return Ok(0);
+    };
+    let local = data_dir.join(LOCAL_DIR);
+    let mut removed = 0;
+    for id in ids.lines().filter(|id| is_uuid(id)) {
+        match std::fs::remove_file(entity_file(&local, id)) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("failed to remove {id} from {}", local.display())),
+        }
+    }
+    if removed > 0 {
+        let mark = local.join(REBUILD_MARK);
+        std::fs::write(&mark, "").with_context(|| format!("failed to write {}", mark.display()))?;
+        crate::tls::hand_to_server_user(&local, &[&mark])?;
+        info!(entities = removed, "users and roles now in Keeper are out of the local directory");
+    }
+    std::fs::remove_file(&list).with_context(|| format!("failed to remove {}", list.display()))?;
+    Ok(removed)
+}
+
+/// Before a start with replication off: what `move_by_hand` listed stays in
+/// the directory.
+pub fn forget_moved(data_dir: &Path) -> Result<()> {
+    match std::fs::remove_file(data_dir.join(MOVED_LIST)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("failed to remove the list of moved users"),
+        _ => Ok(()),
+    }
+}
+
 /// Moves what the local directory holds into Keeper, and keeps the copy of
 /// what Keeper holds.
 pub struct Keeper {
     client: Client,
     data_dir: PathBuf,
+    /// Whether the server has `MOVE`; without it `move_by_hand` moves.
+    by_statement: bool,
     /// The last reason nothing was moved, so that it is reported once.
     refused: Option<String>,
 }
 
 impl Keeper {
-    pub fn new(client: Client, data_dir: &Path) -> Self {
+    pub fn new(client: Client, data_dir: &Path, by_statement: bool) -> Self {
         Self {
             client,
             data_dir: data_dir.to_path_buf(),
+            by_statement,
             refused: None,
         }
     }
@@ -266,7 +403,10 @@ impl Keeper {
     }
 
     async fn pass(&mut self) -> Result<()> {
-        let statements = moves(&self.client.query(LOCAL_ENTITIES).await?)?;
+        let statements = match self.by_statement {
+            true => moves(&self.client.query(LOCAL_ENTITIES).await?)?,
+            false => vec![],
+        };
         let kept = match statements.is_empty() {
             true => None,
             false => self.move_in(statements).await?,
@@ -277,13 +417,7 @@ impl Keeper {
             warn!(reason, "{LOCAL} keeps users or roles the other replicas do not have");
         }
         self.refused = kept;
-        let held = self
-            .client
-            .query(&format!(
-                "SELECT name, hex(value) FROM system.zookeeper WHERE path = '{KEEPER_PATH}/uuid' FORMAT TSV"
-            ))
-            .await?;
-        save_copy(&self.data_dir, &entities(&held))?;
+        save_copy(&self.data_dir, &entities(&self.client.query(&held_query()).await?))?;
         Ok(())
     }
 
@@ -383,6 +517,66 @@ mod tests {
         assert!(!data.join(COPY_DIR).exists());
         // A later start has nothing to put back.
         assert_eq!(restore_offline(data).unwrap(), 0);
+    }
+
+    #[test]
+    fn only_a_server_from_23_8_has_the_statement() {
+        assert!(moved_by_statement(Some((23, 8))));
+        assert!(moved_by_statement(Some((26, 11))));
+        assert!(moved_by_statement(None));
+        assert!(!moved_by_statement(Some((23, 7))));
+        assert!(!moved_by_statement(Some((23, 3))));
+    }
+
+    #[test]
+    fn an_entity_for_keeper_is_its_kind_node_its_id_and_its_name() {
+        let answer = format!("U\t{ID}\t{}\nP\t{OTHER}\t{}\n", hex("ana lyst"), hex("p ON app.t"));
+        assert_eq!(
+            local_by_id(&answer).unwrap(),
+            vec![
+                ("/clickhouse/access/U".to_string(), ID.to_string(), "ana lyst".to_string()),
+                ("/clickhouse/access/P".to_string(), OTHER.to_string(), "p ON app.t".to_string()),
+            ]
+        );
+        assert!(local_by_id("").unwrap().is_empty());
+        // A kind Keeper has no node for, an id that is not one, a name that is not hex.
+        assert!(local_by_id(&format!("X\t{ID}\t{}\n", hex("a"))).is_err());
+        assert!(local_by_id(&format!("U\tnot-an-id\t{}\n", hex("a"))).is_err());
+        assert!(local_by_id(&format!("U\t{ID}\tzz\n")).is_err());
+    }
+
+    #[test]
+    fn what_was_written_to_keeper_by_hand_leaves_the_directory_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let local = data.join(LOCAL_DIR);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(entity_file(&local, ID), "moved").unwrap();
+        std::fs::write(entity_file(&local, OTHER), "kept: Keeper had another of its name").unwrap();
+        // No list: nothing was moved by hand.
+        assert_eq!(drop_moved(data).unwrap(), 0);
+        assert!(!local.join(REBUILD_MARK).exists());
+
+        std::fs::write(data.join(MOVED_LIST), ID).unwrap();
+        assert_eq!(drop_moved(data).unwrap(), 1);
+        assert_eq!(ids_in(&local), BTreeSet::from([OTHER.to_string()]));
+        assert!(local.join(REBUILD_MARK).exists());
+        assert!(!data.join(MOVED_LIST).exists());
+        assert_eq!(drop_moved(data).unwrap(), 0);
+    }
+
+    #[test]
+    fn with_replication_off_what_was_listed_stays_in_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let local = data.join(LOCAL_DIR);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(entity_file(&local, ID), "listed").unwrap();
+        std::fs::write(data.join(MOVED_LIST), ID).unwrap();
+        forget_moved(data).unwrap();
+        forget_moved(data).unwrap();
+        assert_eq!(drop_moved(data).unwrap(), 0);
+        assert_eq!(ids_in(&local), BTreeSet::from([ID.to_string()]));
     }
 
     #[test]
