@@ -23,6 +23,9 @@
 //!   written as `extra.xml`, a name that merges before the wrapper's own
 //!   drop-in, so what the wrapper sets (listeners, TLS, replication) wins.
 //!
+//! - **A retention for the `system.*_log` tables**, in a drop-in of its own
+//!   that merges before the operator's (log_retention.rs).
+//!
 //! - **Replication**, when it is on: the Keeper nodes, this replica's macros,
 //!   the host the other replicas fetch from, and the shared interserver
 //!   credential. A drop-in in `users.d` makes a replicated database refuse a
@@ -223,7 +226,14 @@ pub fn write(config: &Config, tls: Option<&TlsFiles>) -> Result<()> {
     if let Some(tls) = tls {
         write_client(tls)?;
     }
-    write_extra(&config.config_d, std::env::var("CLICKHOUSE_EXTRA_CONFIG_XML").ok().as_deref())?;
+    let extra_config = std::env::var("CLICKHOUSE_EXTRA_CONFIG_XML").ok();
+    crate::log_retention::write(
+        &config.config_d,
+        config.log_retention_days,
+        Path::new(crate::log_retention::UPSTREAM_CONFIG),
+        extra_config.as_deref(),
+    )?;
+    write_extra(&config.config_d, extra_config.as_deref())?;
     write_extra(Path::new(USERS_D), std::env::var("CLICKHOUSE_EXTRA_USERS_XML").ok().as_deref())?;
     Ok(())
 }

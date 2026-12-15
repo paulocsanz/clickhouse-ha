@@ -29,6 +29,7 @@ Running another program (`docker run <image> clickhouse-client ...`, `bash`) byp
 |---|---|---|
 | `CLICKHOUSE_PASSWORD` | required | Or `CLICKHOUSE_PASSWORD_FILE`, or `CLICKHOUSE_SKIP_USER_SETUP=1` when users come from your own `users.d` files |
 | `CLICKHOUSE_LOG_LEVEL` | `information` | Any ClickHouse logger level; an unknown value falls back to the default |
+| `CLICKHOUSE_LOG_RETENTION_DAYS` | `7` | Days the `system.*_log` tables keep their rows; `0` leaves the tables as upstream has them. See "System log retention" |
 | `CLICKHOUSE_TLS_ENABLED` | `true` | `false` opens no TLS listener and issues no certificate |
 | `SSL_CERT_DAYS` | `820` | Validity of the server certificate |
 | `CLICKHOUSE_SHUTDOWN_TIMEOUT` | `60` | Seconds the server gets after SIGTERM before it is killed |
@@ -40,6 +41,39 @@ Running another program (`docker run <image> clickhouse-client ...`, `bash`) byp
 The two `EXTRA` variables are the ones the community ClickHouse template applies with a start command; a service
 moved from it to this image keeps its settings with the start command gone. Both files merge before the wrapper's
 own, so what the wrapper sets (logger, listeners, TLS, replication) wins where the two disagree.
+
+## System log retention
+
+ClickHouse records its own activity in tables (`system.query_log`, `metric_log`, `text_log`, `trace_log` and about
+twenty more). Upstream gives a retention to a few of them and keeps the others for the life of the volume, so they
+grow on a server nobody queries. This image gives them a TTL of `CLICKHOUSE_LOG_RETENTION_DAYS` days, 7 unless set,
+and does not write three of them.
+
+- Not written: `text_log`, a copy of the server log this image already prints on the console, and the profiler's
+  `trace_log` and `processors_profile_log`. The metric tables stay, as the server's built-in dashboard
+  (`/dashboard`) reads them.
+- A table upstream already keeps for fewer days keeps upstream's number (`asynchronous_insert_log`, 3 days).
+- `opentelemetry_span_log` gets none: upstream defines it by its engine and it has no `event_date`. It is written
+  only when queries carry a trace context.
+- `0` writes nothing and the tables are upstream's, the three above included. A value that is not a whole number of
+  days stops the boot.
+- Your own XML wins. A log table `CLICKHOUSE_EXTRA_CONFIG_XML` names is left to you entirely: its TTL, its engine
+  (with `replace="replace"`, as upstream's `partition_by` cannot stay next to an `<engine>`), or its removal
+  (`<metric_log remove="remove"/>`). Naming one of the three brings it back:
+  `<clickhouse><trace_log><ttl>event_date + INTERVAL 1 DAY DELETE</ttl></trace_log></clickhouse>`.
+- Changing the number starts new tables. The server renames a log table that no longer matches its configuration to
+  `<name>_0`, `_1`, ... and creates a new one. The renamed table keeps the retention it was created with and
+  empties on its own.
+- A volume first started on an image from before this retention has such `_0` tables with no TTL, and the
+  `text_log` and `trace_log` it wrote until then: they keep their rows until dropped. List the renamed ones with
+  `SELECT name FROM system.tables WHERE database = 'system' AND match(name, '_log_\\d+$')` and `DROP TABLE` what you
+  do not need.
+
+Measured on 26.8 over 20 minutes of a light steady load (100 rows inserted and one aggregate query every 1.3 s),
+each table merged to one part before reading its size: upstream's configuration wrote 7.4 MB, about 530 MB a day
+and kept for good; with the defaults above the same load wrote 2.2 MB, about 160 MB a day and kept for 7. Both
+day figures are upper bounds: a part of 20 minutes compresses worse than a part of a day (`metric_log` took 0.9 MB
+of the 2.2 MB; a day of it built by repeating those rows took 9 MB, not 65).
 
 ## TLS
 
@@ -198,6 +232,4 @@ leaves the parts a merge or a mutation had replaced in `detached/` under their o
 - Changing the number of Keeper nodes.
 - Recovery when every Keeper volume is lost.
 - Live password rotation (`POST /credentials/rotate`).
-- Retention for the `system.*_log` tables. Upstream keeps most of them forever; their growth on a small volume has
-  not been measured yet.
 - Cache sizes. Upstream sizes its caches from the container's memory limit.

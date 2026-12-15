@@ -73,6 +73,9 @@ pub struct Config {
     pub http_port: u16,
     pub health_port: u16,
     pub log_level: String,
+    /// Days the `system.*_log` tables keep their rows; `None` leaves
+    /// upstream's retention (log_retention.rs).
+    pub log_retention_days: Option<u32>,
     /// `None` when `CLICKHOUSE_TLS_ENABLED=false`.
     pub tls: Option<TlsConfig>,
     /// Seconds ClickHouse gets to stop after SIGTERM before it is killed.
@@ -160,6 +163,9 @@ impl Config {
             http_port: u16::env_parse("CLICKHOUSE_HTTP_PORT", 8123),
             health_port: u16::env_parse("HEALTH_PORT", 8080),
             log_level: log_level(std::env::var("CLICKHOUSE_LOG_LEVEL").ok().as_deref()),
+            log_retention_days: crate::log_retention::days(
+                std::env::var("CLICKHOUSE_LOG_RETENTION_DAYS").ok().as_deref(),
+            )?,
             tls,
             shutdown_timeout_secs: u64::env_parse("CLICKHOUSE_SHUTDOWN_TIMEOUT", 60),
             replication,
