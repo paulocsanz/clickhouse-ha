@@ -41,7 +41,7 @@
           "description": "Native protocol port.",
           "defaultValue": "9000"
         },
-        "CLICKHOUSE_URL": {
+        "DATABASE_URL": {
           "isOptional": false,
           "description": "Private URL of the HTTP interface.",
           "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}"
