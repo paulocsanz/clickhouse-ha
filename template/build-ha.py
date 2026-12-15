@@ -42,7 +42,7 @@ kept = {
     "CLICKHOUSE_PORT": "8123",
     "CLICKHOUSE_NATIVE_PORT": "9000",
     "DATABASE_URL": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}",
-    "CLICKHOUSE_NATIVE_URL": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}",
+    "NATIVE_DATABASE_URL": "clickhouse://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{CLICKHOUSE_DB}}",
     "SSL_CERT_DAYS": "820",
     "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": "60",
 }
@@ -94,7 +94,7 @@ replica_variables.update({name: var(root_ref(name), **optional(name)) for name i
 replica_variables.update({
     "CLICKHOUSE_HOST": var("${{RAILWAY_PRIVATE_DOMAIN}}"),
     "DATABASE_URL": var(kept["DATABASE_URL"]),
-    "CLICKHOUSE_NATIVE_URL": var(kept["CLICKHOUSE_NATIVE_URL"]),
+    "NATIVE_DATABASE_URL": var(kept["NATIVE_DATABASE_URL"]),
     # Only the first replica registers databases in Keeper; the others join them.
     "CLICKHOUSE_REPLICA_JOIN_ONLY": var("true"),
     # One CA for the cluster: the first replica signs this one's certificate.
@@ -265,17 +265,19 @@ services[EDGE_ID] = {
         "CLICKHOUSE_HOST": var("${{RAILWAY_PRIVATE_DOMAIN}}"),
         "CLICKHOUSE_PORT": var("8123"),
         "CLICKHOUSE_NATIVE_PORT": var("9000"),
-        # The name the standalone template gave its URL before it was called
-        # DATABASE_URL. A service deployed then still has it, and converting it
-        # repoints what references it to this service: it has to be here.
+        "NATIVE_DATABASE_URL": var(
+            "clickhouse://" + root_ref("CLICKHOUSE_USER") + ":" + root_ref("CLICKHOUSE_PASSWORD")
+            + "@${{RAILWAY_PRIVATE_DOMAIN}}:9000/" + root_ref("CLICKHOUSE_DB")
+        ),
+        # The names the standalone template gave its two URLs before they were
+        # DATABASE_URL and NATIVE_DATABASE_URL. A service deployed then still
+        # has them, and converting it repoints what references them to this
+        # service: they have to be here.
         "CLICKHOUSE_URL": var(
             "http://" + root_ref("CLICKHOUSE_USER") + ":" + root_ref("CLICKHOUSE_PASSWORD")
             + "@${{RAILWAY_PRIVATE_DOMAIN}}:8123/" + root_ref("CLICKHOUSE_DB")
         ),
-        "CLICKHOUSE_NATIVE_URL": var(
-            "clickhouse://" + root_ref("CLICKHOUSE_USER") + ":" + root_ref("CLICKHOUSE_PASSWORD")
-            + "@${{RAILWAY_PRIVATE_DOMAIN}}:9000/" + root_ref("CLICKHOUSE_DB")
-        ),
+        "CLICKHOUSE_NATIVE_URL": var("${{NATIVE_DATABASE_URL}}"),
         **community_names,
     },
     "clusterRole": "edge",
@@ -295,7 +297,7 @@ _node = {
     "CLICKHOUSE_PORT": "HTTP interface port.",
     "CLICKHOUSE_NATIVE_PORT": "Native protocol port.",
     "DATABASE_URL": "Private URL of this replica's HTTP interface. Applications use the one on ClickHouse HA.",
-    "CLICKHOUSE_NATIVE_URL": "Private URL of this replica's native protocol. Applications use the one on ClickHouse HA.",
+    "NATIVE_DATABASE_URL": "Private URL of this replica's native protocol. Applications use the one on ClickHouse HA.",
     "SSL_CERT_DAYS": "Validity of the server certificate, in days.",
     "RAILWAY_DEPLOYMENT_DRAINING_SECONDS": "Time the server gets to stop cleanly on a redeploy.",
     **{name: declared["description"] for name, declared in system_logs.items()},
@@ -330,7 +332,8 @@ _edge = {
     "CLICKHOUSE_PORT": _node["CLICKHOUSE_PORT"],
     "CLICKHOUSE_NATIVE_PORT": _node["CLICKHOUSE_NATIVE_PORT"],
     "CLICKHOUSE_URL": "Same as DATABASE_URL, under the name the standalone template used before.",
-    "CLICKHOUSE_NATIVE_URL": "Private URL of the native protocol, through HAProxy.",
+    "NATIVE_DATABASE_URL": "Private URL of the native protocol, through HAProxy.",
+    "CLICKHOUSE_NATIVE_URL": "Same as NATIVE_DATABASE_URL, under the name the standalone template used before.",
     "HOST": "Private domain of the cluster, served by HAProxy.",
     "PORT": "HTTP interface port.",
     "HOST_PORT": "Private host and port of the HTTP interface.",
