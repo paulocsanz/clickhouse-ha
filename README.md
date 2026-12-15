@@ -220,6 +220,27 @@ SELECT hostName(), count() FROM clusterAllReplicas('railway', system.query_log) 
 The release lines are where upstream changed (read in its source); the cluster suite checks whichever side the
 image is on.
 
+### Users and roles
+
+Upstream keeps what `CREATE USER`, `CREATE ROLE` and `GRANT` make in a directory on the volume. With two replicas,
+a user made on one could not log in on the other, and the edge sends a client to either. A replica of this image
+keeps them in Keeper (`/clickhouse/access`) instead: made on one replica, they exist on all.
+
+- What the standalone service had is moved to Keeper at the first start with replication on (`MOVE ... TO
+  replicated`), with its password, grants, roles and profiles. It takes a few seconds after the server answers.
+- One shape is not moved: a settings profile that says who it applies to (`CREATE SETTINGS PROFILE ... TO alice`),
+  because ClickHouse drops one side of that link whichever goes first. While the directory has one, nothing in it
+  moves, the log says which profile, and those users log in on the first replica only. Give the profile from the
+  user's side (`ALTER USER alice SETTINGS PROFILE 'p'`, then `ALTER SETTINGS PROFILE p TO NONE`) and they move.
+- Each replica keeps a copy of what Keeper holds on its volume (`railway-access/`). Turning replication off puts
+  the copy back in the server's own directory before it starts, so the users survive without the Keeper nodes.
+  The copy is at most 15 seconds behind.
+- The server does not start without its users: a replica waits for a Keeper node that is serving before it starts
+  the server, and says so in the log. Before, a replica restarted with Keeper down came up with its tables
+  read-only; now it waits. A server that is running stays up when Keeper goes away.
+- A user made with SQL has the `default` profile, so the refusal of plain `MergeTree` above does not reach it.
+  `CREATE USER ... SETTINGS PROFILE 'railway_replicated'` gives it the same rule.
+
 ### One CA for the cluster
 
 The first replica keeps the CA on its volume, the one it had as a standalone service, and signs for the others. A

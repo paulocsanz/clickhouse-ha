@@ -191,6 +191,7 @@ fn render_replication(replication: &ReplicationConfig) -> String {
         escape(&replication.interserver_host),
         escape(&replication.interserver_password)
     ));
+    xml.push_str(&crate::access::render_user_directories());
     xml
 }
 

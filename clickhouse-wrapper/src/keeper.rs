@@ -127,20 +127,59 @@ pub fn is_serving(mntr: &str) -> bool {
     })
 }
 
-/// Ask the local Keeper for `mntr` over its client port.
-pub async fn probe() -> std::result::Result<(), &'static str> {
+async fn mntr(host: &str, port: u16) -> Option<String> {
     let answer = async {
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", CLIENT_PORT)).await?;
+        let mut stream = tokio::net::TcpStream::connect((host, port)).await?;
         stream.write_all(b"mntr").await?;
         let mut answer = String::new();
         stream.read_to_string(&mut answer).await?;
         std::io::Result::Ok(answer)
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(2), answer).await {
-        Ok(Ok(answer)) if is_serving(&answer) => Ok(()),
-        Ok(Ok(_)) => Err("keeper has no leader"),
-        _ => Err("keeper not answering"),
+    tokio::time::timeout(std::time::Duration::from_secs(2), answer).await.ok()?.ok()
+}
+
+/// Ask the local Keeper for `mntr` over its client port.
+pub async fn probe() -> std::result::Result<(), &'static str> {
+    match mntr("127.0.0.1", CLIENT_PORT).await {
+        Some(answer) if is_serving(&answer) => Ok(()),
+        Some(_) => Err("keeper has no leader"),
+        None => Err("keeper not answering"),
     }
+}
+
+/// Whether a server can start against a node that answered `mntr` this way.
+/// A node that answers something else (an ensemble that does not allow the
+/// command) cannot be judged from here: the server is left to find out.
+fn lets_a_server_start(mntr: &str) -> bool {
+    is_serving(mntr) || !(mntr.trim().is_empty() || mntr.contains("not currently serving"))
+}
+
+/// Wait until one of the Keeper nodes is part of a working ensemble.
+///
+/// A replica keeps its users and roles in Keeper (access.rs), and the server
+/// does not start without them: it exits. Nodes of a new cluster all start at
+/// once, and the server would lose that race on every first deploy. A stop
+/// asked for while waiting ends the container.
+pub async fn wait_until_serving(hosts: &[(String, u16)]) -> anyhow::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    for attempt in 0u64.. {
+        for (host, port) in hosts {
+            if mntr(host, *port).await.is_some_and(|answer| lets_a_server_start(&answer)) {
+                return Ok(());
+            }
+        }
+        if attempt % 30 == 5 {
+            tracing::warn!("no Keeper node is serving yet: the server starts once one is");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            _ = sigterm.recv() => std::process::exit(0),
+            _ = sigint.recv() => std::process::exit(0),
+        }
+    }
+    Ok(())
 }
 
 /// The command that starts Keeper as the `clickhouse` user.
@@ -201,5 +240,14 @@ mod tests {
         assert!(is_serving("zk_server_state\tleader\nzk_followers\t2\n"));
         assert!(!is_serving("This instance is not currently serving requests"));
         assert!(!is_serving(""));
+    }
+
+    #[test]
+    fn a_server_waits_for_a_node_that_is_starting_or_has_no_leader() {
+        assert!(lets_a_server_start("zk_version\tv26.8\nzk_server_state\tfollower\n"));
+        assert!(!lets_a_server_start(""));
+        assert!(!lets_a_server_start("This instance is not currently serving requests"));
+        // An ensemble that does not allow `mntr`: not ours to judge.
+        assert!(lets_a_server_start("mntr is not executed because it is not in the whitelist.\n"));
     }
 }
