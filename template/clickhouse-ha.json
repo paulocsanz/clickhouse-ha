@@ -41,7 +41,7 @@
           "preserveExisting": true,
           "description": "Native protocol port."
         },
-        "CLICKHOUSE_URL": {
+        "DATABASE_URL": {
           "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}",
           "preserveExisting": true,
           "description": "Private URL of this replica's HTTP interface. Applications use the one on ClickHouse HA."
@@ -257,7 +257,7 @@
           "defaultValue": "${{RAILWAY_PRIVATE_DOMAIN}}",
           "description": "Private domain of this replica."
         },
-        "CLICKHOUSE_URL": {
+        "DATABASE_URL": {
           "defaultValue": "http://${{CLICKHOUSE_USER}}:${{CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{CLICKHOUSE_DB}}",
           "description": "Private URL of this replica's HTTP interface. Applications use the one on ClickHouse HA."
         },
@@ -477,7 +477,7 @@
         },
         "CLICKHOUSE_URL": {
           "defaultValue": "http://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:8123/${{ClickHouse-1.CLICKHOUSE_DB}}",
-          "description": "Private URL of the HTTP interface, through HAProxy."
+          "description": "Same as DATABASE_URL, under the name the standalone template used before."
         },
         "CLICKHOUSE_NATIVE_URL": {
           "defaultValue": "clickhouse://${{ClickHouse-1.CLICKHOUSE_USER}}:${{ClickHouse-1.CLICKHOUSE_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:9000/${{ClickHouse-1.CLICKHOUSE_DB}}",
