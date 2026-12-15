@@ -40,6 +40,9 @@
 //!   it at. From 25.12 the cluster named after the database is the one to
 //!   query, and `all_replicas` is not declared (see `render_clusters`).
 //!
+//! - **Writes to Keeper through the server**, only for a start that has a
+//!   database to register by hand (registration.rs, before 25.8).
+//!
 //! A second drop-in goes to the client's `config.d`: `clickhouse-client` picks
 //! the host from `CLICKHOUSE_HOST` and tries TLS first for a host that is not
 //! local. Without the CA it rejects the certificate, falls back to the plain
@@ -114,6 +117,7 @@ pub fn render(
     tls: Option<&TlsFiles>,
     listen_host: Option<&str>,
     replication: Option<(&ReplicationConfig, &BetweenReplicas)>,
+    keeper_writes: bool,
 ) -> String {
     let mut xml = String::from("<clickhouse>\n");
     if let Some(host) = listen_host {
@@ -155,6 +159,9 @@ pub fn render(
     if let Some((replication, between)) = replication {
         xml.push_str(&render_replication(replication));
         xml.push_str(&render_clusters(&replication.interserver_host, between));
+    }
+    if keeper_writes {
+        xml.push_str("    <allow_zookeeper_write>true</allow_zookeeper_write>\n");
     }
     xml.push_str("</clickhouse>\n");
     xml
@@ -225,7 +232,7 @@ fn parse_release(version_line: &str) -> Option<(u32, u32)> {
 }
 
 /// Asks the server binary of this image which release it is.
-fn server_release() -> Option<(u32, u32)> {
+pub fn server_release() -> Option<(u32, u32)> {
     let output = Command::new("clickhouse-server").arg("--version").output().ok()?;
     parse_release(&String::from_utf8_lossy(&output.stdout))
 }
@@ -318,12 +325,14 @@ pub fn render_client(tls: &TlsFiles) -> String {
     )
 }
 
-pub fn write(config: &Config, tls: Option<&TlsFiles>) -> Result<()> {
+/// `release` is the server's ([`server_release`]). Called again before the
+/// server is started a second time in the same container: what it reads from
+/// the volume may have changed.
+pub fn write(config: &Config, tls: Option<&TlsFiles>, release: Option<(u32, u32)>) -> Result<()> {
     let between = config
         .replication
         .as_ref()
         .map(|replication| -> Result<BetweenReplicas> {
-            let release = server_release();
             if release.is_none() {
                 warn!("cannot read the server's release: the cluster all_replicas is not declared");
             }
@@ -335,6 +344,9 @@ pub fn write(config: &Config, tls: Option<&TlsFiles>) -> Result<()> {
         tls,
         single_listen_host(),
         config.replication.as_ref().zip(between.as_ref()),
+        config.replication.as_ref().is_some_and(|replication| !replication.join_only)
+            && !crate::registration::by_the_server(release)
+            && crate::registration::is_pending(&config.data_dir),
     );
     write_to(&config.config_d, &xml)?;
     if let Some(replication) = &config.replication {
@@ -410,7 +422,7 @@ mod tests {
 
     #[test]
     fn without_tls_only_the_logger_is_configured() {
-        let xml = render("information", None, None, None);
+        let xml = render("information", None, None, None, false);
         assert!(xml.contains("<level>information</level>"));
         assert!(xml.contains("<console>1</console>"));
         assert!(xml.contains("<log remove=\"remove\"/>"));
@@ -422,7 +434,7 @@ mod tests {
 
     #[test]
     fn a_single_listen_host_replaces_both_of_upstream() {
-        let xml = render("information", None, Some("::"), None);
+        let xml = render("information", None, Some("::"), None, false);
         assert!(xml.contains("<listen_host remove=\"remove\"/>\n    <listen_host>::</listen_host>"));
     }
 
@@ -443,7 +455,7 @@ mod tests {
             cert: PathBuf::from("/data/railway-tls/server.crt"),
             key: PathBuf::from("/data/railway-tls/server.key"),
         };
-        let xml = render("debug", Some(&files), None, None);
+        let xml = render("debug", Some(&files), None, None, false);
         assert!(xml.contains("<https_port>8443</https_port>"));
         assert!(xml.contains("<tcp_port_secure>9440</tcp_port_secure>"));
         assert!(xml.contains("<certificateFile>/data/railway-tls/server.crt</certificateFile>"));
@@ -466,7 +478,7 @@ mod tests {
             password: "pw".into(),
         };
         let between = BetweenReplicas::new("derived".into(), Some((25, 8)));
-        let xml = render("information", None, None, Some((&replication, &between)));
+        let xml = render("information", None, None, Some((&replication, &between)), false);
         assert!(xml.contains("<node><host>k1.internal</host><port>9181</port></node>"));
         assert!(xml.contains("<node><host>k2.internal</host><port>9181</port></node>"));
         assert!(xml.contains("<replica>svc-1</replica>"));
@@ -479,7 +491,11 @@ mod tests {
         assert!(xml.contains("<secret>derived</secret>"));
         assert_eq!(xml.matches("a&amp;b").count(), 1);
         let open = ReplicationConfig { keeper_password: None, ..replication.clone() };
-        assert!(!render("information", None, None, Some((&open, &between))).contains("<identity>"));
+        assert!(!render("information", None, None, Some((&open, &between)), false).contains("<identity>"));
+        // Only a start with a database to register by hand writes to Keeper.
+        assert!(!xml.contains("allow_zookeeper_write"));
+        assert!(render("information", None, None, Some((&replication, &between)), true)
+            .contains("<allow_zookeeper_write>true</allow_zookeeper_write>"));
         // The server's own password never lands in this file.
         assert!(!xml.contains(">pw<"));
     }
@@ -500,7 +516,7 @@ mod tests {
         // No user and no password: the query runs as the user who sent it.
         assert!(!xml.contains("<user>") && !xml.contains("password"));
         // Without replication there is no other replica to query.
-        assert!(!render("information", None, None, None).contains("remote_servers"));
+        assert!(!render("information", None, None, None, false).contains("remote_servers"));
     }
 
     #[test]

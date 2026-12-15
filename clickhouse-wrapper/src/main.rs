@@ -14,6 +14,9 @@
 //!   5. With replication on, declare the databases on the volume replicated
 //!      (replication.rs) and write the Keeper and replica settings. With it
 //!      off, declare any replicated database on the volume standalone again.
+//!      Before 25.8 the server does not register a database in Keeper
+//!      itself: the wrapper does, and starts the server a second time
+//!      (registration.rs, host_name.rs).
 //!      A table conversion that was stopped halfway is finished once the
 //!      server answers (conversion.rs); `/health` is 503 until then.
 //!   6. Start the health server (/health, /role), 503 until the server answers.
@@ -25,10 +28,12 @@ mod config;
 mod conversion;
 mod edge;
 mod health_server;
+mod host_name;
 mod keeper;
 mod log_retention;
 mod logs;
 mod process_manager;
+mod registration;
 mod replication;
 mod server_config;
 mod tls;
@@ -37,11 +42,12 @@ use anyhow::Result;
 use common::init_logging;
 use config::{Config, Mode};
 use health_server::{AppState, Member};
-use replication::{Reconciler, ReplicationState};
+use replication::{ByHand, Reconciler, ReplicationState};
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tracing::error;
 
 /// The upstream entrypoint starts the server when it gets no arguments or
@@ -108,11 +114,16 @@ async fn run_server(args: &[String]) -> Result<()> {
         (Some(tls), None) => Some(tls::ensure(&config.data_dir, tls)?),
         (None, _) => None,
     };
+    let release = server_config::server_release();
+    let registers_itself = registration::by_the_server(release);
     // Only the node that registers databases converts them: on a join-only
     // replica a converted database would have nobody to register it.
     match &config.replication {
         Some(replication) if !replication.join_only => {
-            replication::convert_offline(&config.data_dir)?;
+            let declared = replication::convert_offline(&config.data_dir)?;
+            if !declared.is_empty() && !registers_itself {
+                registration::mark_pending(&config.data_dir)?;
+            }
         }
         Some(_) => {}
         // Replication was on and no longer is: a replicated database cannot
@@ -120,13 +131,21 @@ async fn run_server(args: &[String]) -> Result<()> {
         None => {
             replication::revert_offline(&config.data_dir)?;
             access::restore_offline(&config.data_dir)?;
+            registration::clear_pending(&config.data_dir)?;
+        }
+    }
+    if let (Some(replication), false) = (&config.replication, registers_itself) {
+        // Without it the databases of this replica are read-only after the
+        // next deploy; the wrapper then refuses to register or create one.
+        if let Err(e) = host_name::ensure(&replication.interserver_host) {
+            error!(error = %format!("{e:#}"), "cannot give the server a name that outlives the container");
         }
     }
     // After the flags of this start are written or called off: the tables
     // whose conversion is not known to be complete (conversion.rs).
     let unfinished = conversion::prepare(&config.data_dir)?;
     let converting = Arc::new(AtomicBool::new(!unfinished.is_empty()));
-    server_config::write(&config, tls_files.as_ref())?;
+    server_config::write(&config, tls_files.as_ref(), release)?;
 
     let replication_state = config
         .replication
@@ -166,11 +185,17 @@ async fn run_server(args: &[String]) -> Result<()> {
         ));
     }
 
-    if let (Some(replication), Some(replication_state)) = (&config.replication, replication_state) {
+    let restart = Arc::new(Notify::new());
+    if let (Some(replication), Some(replication_state)) = (&config.replication, &replication_state) {
         // Before anything that queries the server: it starts only once
         // Keeper serves, however long that takes (keeper.rs).
         keeper::wait_until_serving(&replication.keeper_hosts).await?;
-        let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state);
+        let by_hand = (!registers_itself).then(|| ByHand {
+            data_dir: config.data_dir.clone(),
+            converting: converting.clone(),
+            restart: restart.clone(),
+        });
+        let reconciler = Reconciler::new(replication.clone(), config.http_port, replication_state.clone(), by_hand);
         tokio::spawn(reconciler.run_forever());
         let client = client::Client::new(config.http_port, &replication.user, &replication.password);
         tokio::spawn(access::Keeper::new(client, &config.data_dir).run_forever());
@@ -182,11 +207,25 @@ async fn run_server(args: &[String]) -> Result<()> {
         tokio::spawn(conversion::Finisher::new(client, &config.data_dir, unfinished, converting).run());
     }
 
-    let child = process_manager::spawn_server(args, config.replication.is_some())?;
-    if let Some(pid) = child.id() {
-        state.child_pid.store(pid as i32, Ordering::Relaxed);
+    let mut signals = process_manager::Signals::new()?;
+    loop {
+        let child = process_manager::spawn_server(args, config.replication.is_some())?;
+        if let Some(pid) = child.id() {
+            state.child_pid.store(pid as i32, Ordering::Relaxed);
+        }
+        if let Some(replication_state) = &replication_state {
+            replication_state.restarting.store(false, Ordering::Relaxed);
+        }
+        // Returns only when the wrapper itself asked for another start.
+        process_manager::supervise_until(
+            child,
+            Duration::from_secs(config.shutdown_timeout_secs),
+            &mut signals,
+            &restart,
+        )
+        .await?;
+        server_config::write(&config, tls_files.as_ref(), release)?;
     }
-    process_manager::supervise(child, Duration::from_secs(config.shutdown_timeout_secs)).await
 }
 
 async fn run_keeper() -> Result<()> {

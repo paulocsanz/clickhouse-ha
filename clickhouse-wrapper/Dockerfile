@@ -39,10 +39,10 @@ RUN apt-get update \
 
 COPY --from=rust-binaries --chmod=755 /clickhouse-wrapper /usr/local/bin/clickhouse-wrapper
 
-# The first replica registers each database in Keeper with SYSTEM RESTORE
-# DATABASE REPLICA, which came with 25.8. Fail the build on an older server
-# rather than publish a tag whose cluster never becomes healthy.
-RUN clickhouse-local --query "EXPLAIN AST SYSTEM RESTORE DATABASE REPLICA d" >/dev/null
+# A standalone server becomes a replica through the `convert_to_replicated`
+# flag, which came with 24.2. Fail the build on an older server rather than
+# publish a tag whose cluster never becomes healthy.
+RUN clickhouse-local --query "SELECT throwIf(toUInt32(splitByChar('.', version())[1]) * 100 + toUInt32(splitByChar('.', version())[2]) < 2402, 'this image needs ClickHouse 24.2 or later')" >/dev/null
 
 # Runs as root, as upstream does: its entrypoint chowns the (runtime-mounted)
 # volume and drops to the `clickhouse` user before starting the server. The

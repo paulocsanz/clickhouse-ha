@@ -291,7 +291,7 @@ pub fn prepare(data_dir: &Path) -> Result<Vec<Unfinished>> {
     Ok(unfinished)
 }
 
-fn literal(text: &str) -> String {
+pub fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 

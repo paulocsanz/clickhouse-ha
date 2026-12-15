@@ -12,7 +12,8 @@ use nix::unistd::Pid;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, Command};
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{signal, Signal as SignalStream, SignalKind};
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 pub const UPSTREAM_ENTRYPOINT: &str = "/entrypoint.sh";
@@ -69,12 +70,37 @@ fn spawn(mut command: Command) -> Result<Child> {
     Ok(child)
 }
 
-/// Forward SIGTERM/SIGINT to the server and wait for it to stop; exit with a
-/// failure code if it stops on its own.
-pub async fn supervise(mut child: Child, shutdown_timeout: Duration) -> Result<()> {
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
+/// The stop signals of the container. Made once: a signal that arrives while
+/// no process is being supervised (between two starts of the server) is still
+/// delivered to the next call.
+pub struct Signals {
+    sigterm: SignalStream,
+    sigint: SignalStream,
+}
 
+impl Signals {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            sigterm: signal(SignalKind::terminate())?,
+            sigint: signal(SignalKind::interrupt())?,
+        })
+    }
+}
+
+/// Forward SIGTERM/SIGINT to the process and wait for it to stop; exit with a
+/// failure code if it stops on its own.
+pub async fn supervise(child: Child, shutdown_timeout: Duration) -> Result<()> {
+    supervise_until(child, shutdown_timeout, &mut Signals::new()?, &Notify::new()).await
+}
+
+/// [`supervise`], except that it stops the process and returns when `restart`
+/// is notified: the caller starts it again.
+pub async fn supervise_until(
+    mut child: Child,
+    shutdown_timeout: Duration,
+    signals: &mut Signals,
+    restart: &Notify,
+) -> Result<()> {
     tokio::select! {
         status = child.wait() => {
             let code = match status {
@@ -92,8 +118,13 @@ pub async fn supervise(mut child: Child, shutdown_timeout: Duration) -> Result<(
             // database down until someone redeploys.
             std::process::exit(if code == 0 { 1 } else { code });
         }
-        _ = sigterm.recv() => info!("received SIGTERM, shutting down"),
-        _ = sigint.recv() => info!("received SIGINT, shutting down"),
+        _ = signals.sigterm.recv() => info!("received SIGTERM, shutting down"),
+        _ = signals.sigint.recv() => info!("received SIGINT, shutting down"),
+        _ = restart.notified() => {
+            info!("stopping the server to start it again");
+            stop(&mut child, shutdown_timeout).await;
+            return Ok(());
+        }
     }
 
     stop(&mut child, shutdown_timeout).await;
