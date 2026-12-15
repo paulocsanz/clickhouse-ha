@@ -31,6 +31,14 @@
 //!   credential. A drop-in in `users.d` makes a replicated database refuse a
 //!   table that would not replicate (`ENGINE = MergeTree`): the table would
 //!   exist on every replica with different rows on each.
+//! - **A way to query every replica**, with replication on. Upstream gives
+//!   the replicas of a replicated database no credential for each other
+//!   (`default` with an empty password), and before 25.10 lists them by the
+//!   container's hostname, which no other container resolves. The drop-in
+//!   declares the secret they show each other and, up to 25.11, the cluster
+//!   `all_replicas`: every replica that is up, by the name the others reach
+//!   it at. From 25.12 the cluster named after the database is the one to
+//!   query, and `all_replicas` is not declared (see `render_clusters`).
 //!
 //! A second drop-in goes to the client's `config.d`: `clickhouse-client` picks
 //! the host from `CLICKHOUSE_HOST` and tries TLS first for a host that is not
@@ -43,6 +51,8 @@ use anyhow::{Context, Result};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::Path;
+use std::process::Command;
+use tracing::warn;
 
 pub const DROP_IN_NAME: &str = "railway.xml";
 /// The operator's XML. ClickHouse merges drop-ins in name order, last wins:
@@ -57,6 +67,16 @@ pub const KEEPER_USER: &str = "clickhouse";
 /// The user the replicas of one cluster authenticate to each other as.
 const CLUSTER_USER: &str = "clickhouse";
 const PROFILE: &str = "railway_replicated";
+/// The cluster of every replica that is up, for `clusterAllReplicas`. Each
+/// replica registers itself under [`KEEPER_DISCOVERY`]; none needs the list.
+const CLUSTER_NAME: &str = "all_replicas";
+const KEEPER_DISCOVERY: &str = "/clickhouse/discovery";
+/// The named collection every replicated database reads the credential of
+/// its own cluster from (the cluster named after the database).
+const CLUSTER_COLLECTION: &str = "railway_cluster";
+/// The last release, as `(year, month)`, on which [`CLUSTER_NAME`] is
+/// declared: the last one that re-reads the list of replicas on a timer.
+const LAST_RELEASE_WITH_DISCOVERY: (u32, u32) = (25, 11);
 pub const HTTPS_PORT: u16 = 8443;
 pub const NATIVE_TLS_PORT: u16 = 9440;
 
@@ -93,7 +113,7 @@ pub fn render(
     log_level: &str,
     tls: Option<&TlsFiles>,
     listen_host: Option<&str>,
-    replication: Option<&ReplicationConfig>,
+    replication: Option<(&ReplicationConfig, &BetweenReplicas)>,
 ) -> String {
     let mut xml = String::from("<clickhouse>\n");
     if let Some(host) = listen_host {
@@ -132,8 +152,9 @@ pub fn render(
             key = escape(&tls.key.to_string_lossy()),
         ));
     }
-    if let Some(replication) = replication {
+    if let Some((replication, between)) = replication {
         xml.push_str(&render_replication(replication));
+        xml.push_str(&render_clusters(&replication.interserver_host, between));
     }
     xml.push_str("</clickhouse>\n");
     xml
@@ -170,6 +191,93 @@ fn render_replication(replication: &ReplicationConfig) -> String {
         escape(&replication.interserver_host),
         escape(&replication.interserver_password)
     ));
+    xml
+}
+
+/// What lets a query on one replica run on the others.
+pub struct BetweenReplicas {
+    /// What the replicas show each other instead of a user's password
+    /// (tls.rs derives it from the secret they share): the query then runs
+    /// on the other replica as the user who sent it, with that user's grants
+    /// there, and no password is written here.
+    pub secret: String,
+    /// Whether the cluster `all_replicas` is declared.
+    pub discovery: bool,
+}
+
+impl BetweenReplicas {
+    /// `release` is the server's, `None` when it could not be read: then
+    /// `all_replicas` is left out, as on the newest release.
+    pub fn new(secret: String, release: Option<(u32, u32)>) -> Self {
+        Self { secret, discovery: release.is_some_and(|release| release <= LAST_RELEASE_WITH_DISCOVERY) }
+    }
+}
+
+/// The server's release as `(year, month)`: `(25, 8)` for
+/// `ClickHouse server version 25.8.33.6 (official build).`
+fn parse_release(version_line: &str) -> Option<(u32, u32)> {
+    let version = version_line
+        .split_whitespace()
+        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()))?;
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Asks the server binary of this image which release it is.
+fn server_release() -> Option<(u32, u32)> {
+    let output = Command::new("clickhouse-server").arg("--version").output().ok()?;
+    parse_release(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The two ways one query reaches every replica.
+///
+/// - Every replicated database reads the secret from the named collection,
+///   for the cluster ClickHouse names after the database. From 25.10 that
+///   cluster lists the replicas by `interserver_http_host`; before, by the
+///   container's hostname, and no setting changes that.
+/// - `all_replicas`, up to 25.11: each replica registers `own_host` and its
+///   native port in Keeper for as long as its session there lives, so the
+///   cluster is the replicas that are up. The server reads `<discovery>`
+///   only with the `allow_experimental_cluster_discovery` switch.
+///
+///   From 25.12 the server no longer re-reads the list on a timer: a replica
+///   that lost its Keeper session while Keeper was out of reach is missing
+///   from it until it restarts, and a query answers with fewer rows and no
+///   error. So it is not declared there, where the database's own cluster
+///   already answers.
+///
+/// `all_replicas` is not named `default`: a replicated database named
+/// `default` already has a cluster of that name, and tables made on a
+/// standalone server (`Distributed('default', ...)`) expect the stock one, a
+/// single local node.
+fn render_clusters(own_host: &str, between: &BetweenReplicas) -> String {
+    let mut xml = format!(
+        "    <database_replicated>\n\
+         \x20       <collection_name>{CLUSTER_COLLECTION}</collection_name>\n\
+         \x20   </database_replicated>\n\
+         \x20   <named_collections>\n\
+         \x20       <{CLUSTER_COLLECTION}>\n\
+         \x20           <cluster_secret>{secret}</cluster_secret>\n\
+         \x20       </{CLUSTER_COLLECTION}>\n\
+         \x20   </named_collections>\n",
+        secret = escape(&between.secret),
+    );
+    if between.discovery {
+        xml.push_str(&format!(
+            "    <allow_experimental_cluster_discovery>1</allow_experimental_cluster_discovery>\n\
+             \x20   <remote_servers>\n\
+             \x20       <{CLUSTER_NAME}>\n\
+             \x20           <discovery>\n\
+             \x20               <path>{KEEPER_DISCOVERY}/{CLUSTER_NAME}</path>\n\
+             \x20               <my_hostname>{host}</my_hostname>\n\
+             \x20               <secret>{secret}</secret>\n\
+             \x20           </discovery>\n\
+             \x20       </{CLUSTER_NAME}>\n\
+             \x20   </remote_servers>\n",
+            host = escape(own_host),
+            secret = escape(&between.secret),
+        ));
+    }
     xml
 }
 
@@ -210,11 +318,22 @@ pub fn render_client(tls: &TlsFiles) -> String {
 }
 
 pub fn write(config: &Config, tls: Option<&TlsFiles>) -> Result<()> {
+    let between = config
+        .replication
+        .as_ref()
+        .map(|replication| -> Result<BetweenReplicas> {
+            let release = server_release();
+            if release.is_none() {
+                warn!("cannot read the server's release: the cluster all_replicas is not declared");
+            }
+            Ok(BetweenReplicas::new(crate::tls::query_secret(&replication.interserver_password)?, release))
+        })
+        .transpose()?;
     let xml = render(
         &config.log_level,
         tls,
         single_listen_host(),
-        config.replication.as_ref(),
+        config.replication.as_ref().zip(between.as_ref()),
     );
     write_to(&config.config_d, &xml)?;
     if let Some(replication) = &config.replication {
@@ -345,17 +464,68 @@ mod tests {
             user: "default".into(),
             password: "pw".into(),
         };
-        let xml = render("information", None, None, Some(&replication));
+        let between = BetweenReplicas::new("derived".into(), Some((25, 8)));
+        let xml = render("information", None, None, Some((&replication, &between)));
         assert!(xml.contains("<node><host>k1.internal</host><port>9181</port></node>"));
         assert!(xml.contains("<node><host>k2.internal</host><port>9181</port></node>"));
         assert!(xml.contains("<replica>svc-1</replica>"));
         assert!(xml.contains("<interserver_http_host>ch-1.internal</interserver_http_host>"));
         assert!(xml.contains("<password>a&amp;b</password>"));
         assert!(xml.contains("<identity>clickhouse:k-secret</identity>"));
+        // What the replicas show each other is the derived secret, never the
+        // one they share.
+        assert!(xml.contains("<cluster_secret>derived</cluster_secret>"));
+        assert!(xml.contains("<secret>derived</secret>"));
+        assert_eq!(xml.matches("a&amp;b").count(), 1);
         let open = ReplicationConfig { keeper_password: None, ..replication.clone() };
-        assert!(!render("information", None, None, Some(&open)).contains("<identity>"));
+        assert!(!render("information", None, None, Some((&open, &between))).contains("<identity>"));
         // The server's own password never lands in this file.
         assert!(!xml.contains(">pw<"));
+    }
+
+    #[test]
+    fn replication_declares_the_secret_between_replicas_and_the_cluster_of_all_of_them() {
+        let xml = render_clusters("ch-1.internal", &BetweenReplicas::new("derived".into(), Some((25, 8))));
+        // Every replicated database reads the secret of its own cluster.
+        assert!(xml.contains("<database_replicated>\n        <collection_name>railway_cluster</collection_name>"));
+        assert!(xml.contains("<railway_cluster>\n            <cluster_secret>derived</cluster_secret>"));
+        // The cluster of every replica: this one registers the name the
+        // others reach it at, not the container's hostname.
+        assert!(xml.contains("<allow_experimental_cluster_discovery>1</allow_experimental_cluster_discovery>"));
+        assert!(xml.contains("<all_replicas>\n            <discovery>"));
+        assert!(xml.contains("<path>/clickhouse/discovery/all_replicas</path>"));
+        assert!(xml.contains("<my_hostname>ch-1.internal</my_hostname>"));
+        assert!(xml.contains("<secret>derived</secret>"));
+        // No user and no password: the query runs as the user who sent it.
+        assert!(!xml.contains("<user>") && !xml.contains("password"));
+        // Without replication there is no other replica to query.
+        assert!(!render("information", None, None, None).contains("remote_servers"));
+    }
+
+    #[test]
+    fn all_replicas_is_declared_only_while_the_server_re_reads_the_list() {
+        let declares = |release| {
+            let xml = render_clusters("ch-1.internal", &BetweenReplicas::new("derived".into(), release));
+            // The secret of a database's own cluster is there on every release.
+            assert!(xml.contains("<cluster_secret>derived</cluster_secret>"));
+            assert_eq!(xml.contains("<discovery>"), xml.contains("allow_experimental_cluster_discovery"));
+            xml.contains("<all_replicas>")
+        };
+        assert!(declares(Some((25, 8))));
+        assert!(declares(Some((25, 11))));
+        assert!(!declares(Some((25, 12))));
+        assert!(!declares(Some((26, 1))));
+        assert!(!declares(Some((26, 11))));
+        // A release that cannot be read is taken for a new one.
+        assert!(!declares(None));
+    }
+
+    #[test]
+    fn the_release_is_read_from_the_version_line() {
+        assert_eq!(parse_release("ClickHouse server version 25.8.33.6 (official build).\n"), Some((25, 8)));
+        assert_eq!(parse_release("ClickHouse server version 26.11.1.2-testing (official build)."), Some((26, 11)));
+        assert_eq!(parse_release(""), None);
+        assert_eq!(parse_release("ClickHouse server version unknown"), None);
     }
 
     #[test]

@@ -262,6 +262,19 @@ fn openssl(args: &[&str]) -> Result<Vec<u8>> {
 /// never sent to the health port, and it reaches `openssl` on its input, not
 /// on its command line.
 pub fn signing_token(cluster_secret: &str) -> Result<String> {
+    digest_for("railway-clickhouse-ca", cluster_secret)
+}
+
+/// What the replicas of one cluster show each other when one runs a query on
+/// the others (`clusterAllReplicas`): a digest of the same secret, under a
+/// purpose of its own, so that neither it nor the signing token gives the
+/// other, or the secret, away.
+pub fn query_secret(cluster_secret: &str) -> Result<String> {
+    digest_for("railway-clickhouse-cluster", cluster_secret)
+}
+
+/// The SHA-256 of `<purpose>:<secret>`, in hex.
+fn digest_for(purpose: &str, cluster_secret: &str) -> Result<String> {
     let mut child = Command::new("openssl")
         .args(["dgst", "-sha256", "-r"])
         .stdin(Stdio::piped())
@@ -273,7 +286,7 @@ pub fn signing_token(cluster_secret: &str) -> Result<String> {
         .stdin
         .take()
         .context("openssl took no input")?
-        .write_all(format!("railway-clickhouse-ca:{cluster_secret}").as_bytes())
+        .write_all(format!("{purpose}:{cluster_secret}").as_bytes())
         .context("failed to write to openssl")?;
     let output = child.wait_with_output().context("openssl did not finish")?;
     let digest = String::from_utf8_lossy(&output.stdout)
@@ -595,6 +608,20 @@ mod tests {
         let old: Issued =
             serde_json::from_str(r#"{"hostnames":["localhost"],"not_after_unix":5}"#).unwrap();
         assert!(!old.cluster);
+    }
+
+    #[test]
+    fn the_signing_token_and_the_query_secret_are_digests_of_their_own() {
+        // The token is what clusters already running show their first
+        // replica: it must not change.
+        assert_eq!(
+            signing_token("s").unwrap(),
+            "205378f3d6092955b16b8fd9c80bd53cfa880a2dbe6c6543976e7cec77588f51"
+        );
+        assert_eq!(
+            query_secret("s").unwrap(),
+            "d293003c6c3ea265641559c91d731c691c05a7b98988cbecdf5df7d656ade5e2"
+        );
     }
 
     #[test]

@@ -54,11 +54,15 @@ EDGE="$PREFIX-edge"
 KEEPERS="$K1,$K2,$K3"
 KEEPER_HOSTS="$K1:9181,$K2:9181,$K3:9181"
 
+# The container's own hostname is another matter: on the platform it is the
+# container id, which no other container resolves. Here Docker serves the short
+# hostname to the network but not the domain, so the name the server takes for
+# its own (`fqdn()`) is one the others cannot resolve either.
 run() { # run <name> [docker run args...]: a container on the network with its own volume
 	local name=$1
 	shift
 	docker volume create --label "$LABEL" "$name" >/dev/null
-	docker run -d --label "$LABEL" --name "$name" --hostname "$name" --network "$NETWORK" \
+	docker run -d --label "$LABEL" --name "$name" --hostname "c-${name##*-}" --domainname "$PREFIX.invalid" --network "$NETWORK" \
 		--ulimit nofile=262144:262144 -v "$name:/var/lib/clickhouse" \
 		-e "RAILWAY_PRIVATE_DOMAIN=$name" "$@" "$IMAGE" >/dev/null
 }
@@ -139,6 +143,30 @@ engine_of() { # engine_of <container> <database> <table>
 	query "$1" "SELECT engine FROM system.tables WHERE database = '$2' AND name = '$3'"
 }
 
+replicas_of() { # replicas_of <container> <cluster>: the replicas that answer one query sent to every replica of that cluster
+	query "$1" "SELECT getMacro('replica') FROM clusterAllReplicas('$2', system.one) ORDER BY 1" 2>&1 | head -3 | cut -c1-200 | paste -sd, -
+}
+
+answer() { # answer <container> <cluster> <replica ids>: exactly those replicas answer, each once
+	[ "$(replicas_of "$1" "$2")" = "$3" ]
+}
+
+release() { # release <container>: 2508 for 25.8.33.6
+	query "$1" "SELECT toUInt32(splitByChar('.', version())[1]) * 100 + toUInt32(splitByChar('.', version())[2])"
+}
+
+# From 25.10 a replicated database lists its replicas by the name the others
+# reach them at; before, by the container's hostname.
+database_cluster_resolves() { # database_cluster_resolves <container>
+	[ "$(release "$1")" -ge 2510 ]
+}
+
+# Up to 25.11 the image declares all_replicas; from 25.12 the server no longer
+# re-reads that list, and the database's own cluster is the one to query.
+declares_all_replicas() { # declares_all_replicas <container>
+	[ "$(release "$1")" -le 2511 ]
+}
+
 echo "== keeper ensemble"
 keeper "$K1"
 keeper "$K2"
@@ -217,6 +245,40 @@ check "a table created on one replica appears on the other" eventually 30 \
 query "$S1" "CREATE DATABASE later ENGINE = Replicated('/clickhouse/databases/later', '{shard}', '{replica}')"
 check "a database created on one replica appears on the other" eventually 45 \
 	bash -c "[ \"\$(docker exec $S2 clickhouse-client --host localhost --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'later'\")\" = Replicated ]"
+
+echo "== one query on every replica"
+is "the server's own hostname is not the name the others reach it at" "$(query "$S2" "SELECT fqdn()")" "c-s2.$PREFIX.invalid"
+docker exec "$S1" getent hosts "c-s2.$PREFIX.invalid" >/dev/null &&
+	fail "and no other replica resolves it" || pass "and no other replica resolves it"
+if declares_all_replicas "$S1"; then
+	EVERY_REPLICA=all_replicas
+	check "all_replicas answers one row per replica" eventually 30 answer "$S1" all_replicas "id-$S1,id-$S2"
+	check "asked on the other replica too" eventually 30 answer "$S2" all_replicas "id-$S1,id-$S2"
+	is "it lists them by the name the others reach them at" \
+		"$(query "$S1" "SELECT host_name FROM system.clusters WHERE cluster = 'all_replicas' ORDER BY host_name" | paste -sd, -)" "$S1,$S2"
+else
+	EVERY_REPLICA=app
+	is "from 25.12 all_replicas is not declared" \
+		"$(query "$S1" "SELECT count() FROM system.clusters WHERE cluster = 'all_replicas'")" "0"
+	is "nor is the switch for it set" \
+		"$(docker exec "$S1" grep -c allow_experimental_cluster_discovery /etc/clickhouse-server/config.d/railway.xml)" "0"
+fi
+is "the query runs there as the user who sent it" \
+	"$(query "$S1" "SELECT DISTINCT currentUser() FROM clusterAllReplicas('$EVERY_REPLICA', system.one)")" "default"
+if database_cluster_resolves "$S1"; then
+	is "the database's own cluster answers one row per replica" "$(replicas_of "$S1" app)" "id-$S1,id-$S2"
+	is "asked on the other replica too" "$(replicas_of "$S2" app)" "id-$S1,id-$S2"
+	is "and so does the cluster of a database created later" "$(replicas_of "$S2" later)" "id-$S1,id-$S2"
+else
+	# The row of the node asked, then the other replica by a name nobody
+	# resolves. No setting changes the name before 25.10.
+	grep -q "c-s2.$PREFIX.invalid.*DNS_ERROR" <<<"$(query "$S1" "SELECT 1 FROM clusterAllReplicas('app', system.one)" 2>&1)" &&
+		pass "before 25.10 the database's own cluster names the other replica by its container hostname" ||
+		fail "before 25.10 the database's own cluster names the other replica by its container hostname"
+fi
+query "$S1" "SELECT * FROM system.named_collections FORMAT Vertical" 2>&1 | grep -q "$(printf 'railway-clickhouse-cluster:e2e-interserver' | openssl dgst -sha256 -r | cut -d' ' -f1)" &&
+	fail "the secret between the replicas is not shown to the user" ||
+	pass "the secret between the replicas is not shown to the user"
 
 echo "== /role names the first replica, and only while it holds everything"
 role_status() { http_status "$1" http://127.0.0.1:8080/role; }
@@ -299,6 +361,7 @@ edge_answers() { # edge_answers <sql> <expected>
 }
 check "a query through the edge answers" eventually 30 edge_answers "SELECT count() FROM app.events" 100007
 is "the edge sends clients to the first replica" "$(through_edge "SELECT getMacro('replica')")" "id-$S1"
+is "one query through the edge reaches every replica" "$(through_edge "SELECT count() FROM clusterAllReplicas('$EVERY_REPLICA', system.one)")" "2"
 check "the native port works through the edge" \
 	docker exec "$S2" clickhouse-client --host "$EDGE" --port 9000 --user default --password "$PASSWORD" --query "SELECT 1"
 check "TLS through the edge matches the certificate" \
@@ -313,11 +376,18 @@ check "the edge takes the dead replica out" eventually 30 edge_dropped node1
 check "the edge moves to the other replica" eventually 30 edge_answers "SELECT getMacro('replica')" "id-$S2"
 through_edge "INSERT INTO app.events SELECT number + 2000000, 'while-s1-down' FROM numbers(5)" >/dev/null
 is "writes go on" "$(query "$S2" "SELECT count() FROM app.events")" "100012"
+if declares_all_replicas "$S2"; then
+	check "all_replicas leaves the dead replica out" eventually 60 answer "$S2" all_replicas "id-$S2"
+else
+	is "the database's own cluster answers without the dead replica when asked to skip it" \
+		"$(query "$S2" "SELECT getMacro('replica') FROM clusterAllReplicas('app', system.one) SETTINGS skip_unavailable_shards = 1")" "id-$S2"
+fi
 check "TLS through the edge verifies against the same CA on the other replica" \
 	docker exec "$S2" wget -qO- --ca-certificate="$TLS_DIR/cluster-ca.crt" "https://$EDGE:8443/ping"
 docker start "$S1" >/dev/null
 check "it comes back healthy" wait_healthy "$S1"
 check "and catches up" eventually 30 count_is "$S1" app.events 100012
+check "one query reaches it again" eventually 30 answer "$S2" "$EVERY_REPLICA" "id-$S1,id-$S2"
 is "its CA is the same after the restart" "$(fingerprint "$S1" ca.crt)" "$CA"
 is "the second start converted nothing more" "$(docker logs "$S1" 2>&1 | grep -c 'database declared replicated')" "2"
 
@@ -333,6 +403,11 @@ member "$S3"
 check "/health answers 200" wait_healthy "$S3"
 check "it has every row" eventually 60 count_is "$S3" app.events 100015
 is "the three are one cluster" "$(query "$S3" "SELECT count() FROM system.clusters WHERE cluster = 'app'")" "3"
+check "one query answers one row for each of the three" eventually 30 answer "$S1" "$EVERY_REPLICA" "id-$S1,id-$S2,id-$S3"
+check "asked on the new replica too" eventually 30 answer "$S3" "$EVERY_REPLICA" "id-$S1,id-$S2,id-$S3"
+if database_cluster_resolves "$S3"; then
+	is "and so does the database's own cluster" "$(replicas_of "$S3" app)" "id-$S1,id-$S2,id-$S3"
+fi
 
 S2_LOG=$(docker logs "$S2" 2>&1)
 is "the edge's probes leave no error in a replica's log" "$(grep -c 'Broken pipe' <<<"$S2_LOG" || true)" "0"
@@ -418,6 +493,10 @@ is "both hold the database, replicated" "$(for s in "$S1" "$S2"; do query "$s" "
 query "$S2" "CREATE TABLE app.t (x UInt8) ENGINE = ReplicatedMergeTree ORDER BY x" >/dev/null
 query "$S2" "INSERT INTO app.t VALUES (1), (2), (3)"
 check "rows written on one reach the other" eventually 30 count_is "$S1" app.t 3
+check "one query reaches both" eventually 30 answer "$S2" "$EVERY_REPLICA" "id-$S1,id-$S2"
+if database_cluster_resolves "$S1"; then
+	is "and through the database's own cluster" "$(replicas_of "$S1" app)" "id-$S1,id-$S2"
+fi
 check "the join-only node ends with a certificate the first signed" eventually 150 served_verifies "$S1" ca.crt "$S2" 8443
 
 echo "== the server is killed while it converts a table with many parts"

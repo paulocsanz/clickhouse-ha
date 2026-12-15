@@ -184,6 +184,41 @@ standalone service does) is the same thing backwards, at the next start:
 - To turn replication on again the Keeper nodes must be new ones. With the old Keeper data the server refuses to
   start ("Found existing ZooKeeper path ... Table will not be converted"), and nothing is lost.
 
+### Querying every replica
+
+A query runs on the replica that receives it. To run it on all of them, name a cluster. Which one depends on the
+release:
+
+| Upstream | Cluster to name | Example |
+|---|---|---|
+| 25.12 and later | the one named after a replicated database | `clusterAllReplicas('railway', system.query_log)` |
+| 25.10, 25.11 | either | |
+| 25.8, 25.9 | `all_replicas` | `clusterAllReplicas('all_replicas', system.query_log)` |
+
+```sql
+SELECT hostName(), count() FROM clusterAllReplicas('railway', system.query_log) GROUP BY 1
+```
+
+- The cluster of a database is every replica registered for it, the ones that are down included: the query fails
+  while one is down, unless you add `SETTINGS skip_unavailable_shards = 1`. Before 25.10 it does not answer at all
+  beyond the replica asked (`DNS_ERROR`): the server lists the other replicas by their container hostnames, which
+  no other container resolves, and has no setting for it.
+- `all_replicas` is the replicas that are up, by private domain. Each one registers itself in Keeper
+  (`/clickhouse/discovery/all_replicas`) for as long as it runs; none is told the list. A replica that dies leaves
+  the cluster when its Keeper session ends (17 and 24 seconds in two runs); until then the query fails on it.
+- **`all_replicas` is not declared from 25.12.** Upstream stopped re-reading its list on a timer there: a replica
+  that could not reach Keeper for longer than its session lasts was missing from the list until it restarted, and
+  the query answered with fewer rows and no error (seen on 26.8, the replica still missing 5 minutes later; on 25.8
+  both replicas were listed again 41 seconds after Keeper returned). A cluster upgraded from 25.11 or older to
+  25.12 or newer loses the name: queries and `Distributed` tables that use it must name the database's cluster.
+- On the other replicas the query runs as the user who sent it, and that user's password is not sent: the replicas
+  show each other a secret derived from `CLICKHOUSE_INTERSERVER_PASSWORD`. Nothing to set, and a cluster that was
+  already running has it after its replicas restart on this image.
+- `default` is still upstream's own cluster of one local node, as on a standalone server.
+
+The release lines are where upstream changed (read in its source); the cluster suite checks whichever side the
+image is on.
+
 ### One CA for the cluster
 
 The first replica keeps the CA on its volume, the one it had as a standalone service, and signs for the others. A
@@ -268,6 +303,8 @@ leaves the parts a merge or a mutation had replaced in `detached/` under their o
   `mntr` and `ruok` commands, and the Raft port 9234. A cluster created before the secret existed keeps its old
   nodes open.
 - A replica follows a replaced cluster CA only when its certificate is next due (see "One CA for the cluster").
+- One cluster name for "every replica" on every release: `all_replicas` exists up to 25.11 only (see "Querying
+  every replica").
 - Changing the number of Keeper nodes.
 - Recovery when every Keeper volume is lost.
 - Live password rotation (`POST /credentials/rotate`).
