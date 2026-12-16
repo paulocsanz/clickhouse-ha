@@ -14,7 +14,7 @@
         "CLICKHOUSE_USER": {
           "isOptional": false,
           "description": "User created at boot.",
-          "defaultValue": "default"
+          "defaultValue": "railway"
         },
         "CLICKHOUSE_PASSWORD": {
           "isOptional": false,

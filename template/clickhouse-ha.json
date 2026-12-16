@@ -12,7 +12,7 @@
       },
       "variables": {
         "CLICKHOUSE_USER": {
-          "defaultValue": "default",
+          "defaultValue": "railway",
           "preserveExisting": true,
           "description": "User created at boot."
         },

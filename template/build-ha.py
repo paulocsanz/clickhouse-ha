@@ -35,7 +35,7 @@ keepers = [f"Keeper-{n}" for n in (1, 2, 3)]
 
 # What the standalone template already set: kept as the service has it.
 kept = {
-    "CLICKHOUSE_USER": "default",
+    "CLICKHOUSE_USER": "railway",
     "CLICKHOUSE_PASSWORD": '${{ secret(32, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") }}',
     "CLICKHOUSE_DB": "railway",
     "CLICKHOUSE_HOST": "${{RAILWAY_PRIVATE_DOMAIN}}",
