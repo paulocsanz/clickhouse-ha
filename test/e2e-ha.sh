@@ -238,6 +238,63 @@ declares_all_replicas() { # declares_all_replicas <container>
 	[ "$release" -ge 2401 ] && [ "$release" -le 2511 ]
 }
 
+# What the official binary does with a table that would not replicate in a
+# replicated database: it refuses it, and has no setting that turns the engine
+# into its replicated form. The one place that says so: an image whose server
+# does turn it changes this function and nothing else.
+explicit_mergetree_is_refused() { # explicit_mergetree_is_refused <container>
+	refuses "$1" "CREATE TABLE app.plain (x UInt8) ENGINE = MergeTree ORDER BY x" 'are allowed in a Replicated database' &&
+		table_is_gone "$1" app.plain
+}
+
+refuses() { # refuses <container> <sql> <text>: the server answers the statement with an error that carries the text
+	local answer
+	answer=$(query "$1" "$2" 2>&1) && return 1
+	grep -q "$3" <<<"$answer"
+}
+
+# From 24.9 the server can take a Keeper path written in a statement and use
+# its own instead, and the image sets that. Up to 24.8 the path written is the
+# table's path. The macro `cluster` is declared from 24.9 for the same reason:
+# its value changes at 25.12 and must not reach a stored path.
+replaces_written_paths() { # replaces_written_paths <container>
+	[ "$(release "$1")" -ge 2409 ]
+}
+
+# From 26.1 the server has a setting that drops ON CLUSTER on a table of a
+# replicated database, and the image sets it. Before, the server takes only
+# the database's own name there.
+drops_on_cluster() { # drops_on_cluster <container>
+	[ "$(release "$1")" -ge 2601 ]
+}
+
+# Up to 26.10 the restriction on a replicated database also refuses a table
+# that keeps no rows of its own (Distributed). 26.11 takes it.
+refuses_tables_without_rows_of_their_own() { # refuses_tables_without_rows_of_their_own <container>
+	[ "$(release "$1")" -lt 2611 ]
+}
+
+# From 26.3 a replicated database can declare its cluster as replicating by
+# itself, and the image does: a Distributed table over it sends each row to
+# one replica. An older server does not know the setting.
+replicates_by_itself() { # replicates_by_itself <container>
+	[ "$(release "$1")" -ge 2603 ]
+}
+
+keeper_path_of() { # keeper_path_of <container> <table in app>
+	query "$1" "SELECT zookeeper_path FROM system.replicas WHERE database = 'app' AND table = '$2'"
+}
+
+has_column() { # has_column <container> <table in app> <column>
+	[ "$(query "$1" "SELECT count() FROM system.columns WHERE database = 'app' AND table = '$2' AND name = '$3'")" = 1 ]
+}
+
+# written_on_one_read_on_the_other <description> <table in app>: 50 rows written on the first replica are read on the second
+written_on_one_read_on_the_other() {
+	query "$S1" "INSERT INTO app.$2 SELECT number FROM numbers(50)" >/dev/null 2>&1
+	check "$1" eventually 30 count_is "$S2" "app.$2" 50
+}
+
 # Before 24.1 no cluster reaches every replica: all_replicas is not declared
 # and the database's own cluster has no secret (see above).
 one_query_reaches() { # one_query_reaches <description> <seconds> <container> <replica ids>
@@ -304,8 +361,7 @@ grep -q 'may miss their rows' <<<"$conversion_log" &&
 is "the default database is replicated too" "$(query "$S1" "SELECT engine FROM system.databases WHERE name = 'default'")" "Replicated"
 is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
 is "the replica is named after the service id" "$(query "$S1" "SELECT DISTINCT replica_name FROM system.replicas")" "id-$S1"
-check "a table that would not replicate is refused" \
-	bash -c "docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query 'CREATE TABLE app.plain (x UInt8) ENGINE = MergeTree ORDER BY x' 2>&1 | grep -q 'are allowed in a Replicated database'"
+check "a table that would not replicate is refused" explicit_mergetree_is_refused "$S1"
 check "the user made while standalone moves to Keeper" eventually 30 \
 	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT storage FROM system.users WHERE name = 'analyst'\")\" = replicated ]"
 check "and still reads through its role" reads_as "$S1" analyst analyst-pass-1
@@ -337,6 +393,70 @@ check "a table created on one replica appears on the other" eventually 30 \
 query "$S1" "CREATE DATABASE later ENGINE = Replicated('/clickhouse/databases/later', '{shard}', '{replica}')"
 check "a database created on one replica appears on the other" eventually 45 \
 	bash -c "[ \"\$(docker exec $S2 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'later'\")\" = Replicated ]"
+
+echo "== SQL written for a cluster made by hand"
+WRITTEN_PATH='/clickhouse/tables/{shard}/{database}/{table}'
+query "$S1" "CREATE TABLE app.written_path (id UInt64) ENGINE = ReplicatedMergeTree('$WRITTEN_PATH', '{replica}') ORDER BY id" >/dev/null
+written_on_one_read_on_the_other "a table created with a Keeper path and a replica name replicates" written_path
+if replaces_written_paths "$S1"; then
+	is "from 24.9 it lives under the server's own path, not the one written" "$(keeper_path_of "$S1" written_path)" \
+		"/clickhouse/tables/$(query "$S1" "SELECT uuid FROM system.tables WHERE database = 'app' AND name = 'written_path'")/1"
+	if declares_all_replicas "$S1"; then
+		is "the macro cluster names all_replicas where it is declared" "$(query "$S1" "SELECT getMacro('cluster')")" "all_replicas"
+	else
+		is "from 25.12 the macro cluster names the cluster of the configured database" "$(query "$S1" "SELECT getMacro('cluster')")" "app"
+	fi
+	query "$S1" "CREATE TABLE app.cluster_in_path (id UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{cluster}/{shard}/{table}', '{replica}') ORDER BY id" >/dev/null
+	written_on_one_read_on_the_other "a path with the macro cluster in it is taken" cluster_in_path
+	is "and the macro is not in the path the table keeps" \
+		"$(docker exec "$S1" grep -c '{cluster}\|all_replicas' /var/lib/clickhouse/metadata/app/cluster_in_path.sql)" "0"
+else
+	is "up to 24.8 the path written is the table's path" "$(keeper_path_of "$S1" written_path)" "/clickhouse/tables/1/app/written_path"
+	is "and the macro cluster, whose value changes at 25.12, is not declared" \
+		"$(query "$S1" "SELECT count() FROM system.macros WHERE macro = 'cluster'")" "0"
+fi
+if drops_on_cluster "$S1"; then
+	query "$S1" "CREATE TABLE app.on_cluster_macro ON CLUSTER '{cluster}' (id UInt64) ENGINE = ReplicatedMergeTree('$WRITTEN_PATH', '{replica}') ORDER BY id" >/dev/null
+	written_on_one_read_on_the_other "from 26.1 ON CLUSTER '{cluster}' with a written path creates the table on every replica" on_cluster_macro
+	query "$S1" "CREATE TABLE app.on_cluster_default ON CLUSTER default (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id" >/dev/null
+	written_on_one_read_on_the_other "and so does ON CLUSTER default, the name of upstream's own cluster" on_cluster_default
+	query "$S1" "ALTER TABLE app.on_cluster_default ON CLUSTER '{cluster}' ADD COLUMN v String" >/dev/null
+	check "an ALTER with ON CLUSTER reaches the other replica" eventually 30 has_column "$S2" on_cluster_default v
+else
+	refuses "$S1" "CREATE TABLE app.on_cluster_default ON CLUSTER default (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id" 'ON CLUSTER is not allowed for Replicated database' &&
+		table_is_gone "$S1" app.on_cluster_default &&
+		pass "before 26.1 ON CLUSTER with a name other than the database's is refused" ||
+		fail "before 26.1 ON CLUSTER with a name other than the database's is refused"
+	query "$S1" "CREATE TABLE app.on_cluster_own ON CLUSTER app (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id" >/dev/null
+	written_on_one_read_on_the_other "and with the database's own name it creates the table on every replica" on_cluster_own
+fi
+# Asked until the server answers with the refusal itself: a replicated
+# database asks Keeper first, and a Keeper session lost at that moment is
+# another error. A table that was created is never a pass.
+check "an explicit MergeTree is still refused" eventually 30 explicit_mergetree_is_refused "$S1"
+if refuses_tables_without_rows_of_their_own "$S1"; then
+	check "and so is a Distributed table" eventually 30 \
+		refuses "$S1" "CREATE TABLE app.over_replicas AS app.written_path ENGINE = Distributed(app, app, written_path, rand())" 'are allowed in a Replicated database'
+else
+	query "$S1" "CREATE TABLE app.over_replicas AS app.written_path ENGINE = Distributed(app, app, written_path, rand())" >/dev/null
+	is "from 26.11 the official server takes a Distributed table there" "$(engine_of "$S1" app over_replicas)" "Distributed"
+	# written_path holds the 50 rows written to it above. A row sent to both
+	# replicas would be counted twice on each, so the count is read once
+	# nothing is left to send or to fetch, not waited for.
+	query "$S1" "INSERT INTO app.over_replicas SELECT number + 1000 FROM numbers(10)" >/dev/null
+	query "$S2" "INSERT INTO app.over_replicas SELECT number + 2000 FROM numbers(10)" >/dev/null
+	for node in "$S1" "$S2"; do query "$node" "SYSTEM FLUSH DISTRIBUTED app.over_replicas" >/dev/null; done
+	check "rows written through it on either replica reach both" eventually 30 \
+		bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT uniqExact(id) FROM app.written_path\")\" = 70 ] && [ \"\$(docker exec $S2 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT uniqExact(id) FROM app.written_path\")\" = 70 ]"
+	for node in "$S1" "$S2"; do query "$node" "SYSTEM SYNC REPLICA app.written_path" >/dev/null; done
+	is "and land once on the first" "$(query "$S1" "SELECT count() FROM app.written_path")" "70"
+	is "and once on the other" "$(query "$S2" "SELECT count() FROM app.written_path")" "70"
+	query "$S1" "DROP TABLE app.over_replicas SYNC" >/dev/null
+fi
+if replicates_by_itself "$S1"; then
+	is "from 26.3 the cluster of a replicated database replicates by itself" \
+		"$(query "$S2" "SELECT groupUniqArray(internal_replication) FROM system.clusters WHERE cluster = 'app'")" "[1]"
+fi
 
 echo "== one query on every replica"
 is "the container's hostname is not the name the others reach it at" "$(query "$S2" "SELECT hostName()")" "c-s2"
