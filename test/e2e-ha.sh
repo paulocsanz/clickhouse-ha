@@ -471,6 +471,18 @@ check "the edge takes the dead replica out" eventually 30 edge_dropped node1
 check "the edge moves to the other replica" eventually 30 edge_answers "SELECT getMacro('replica')" "id-$S2"
 through_edge "INSERT INTO app.events SELECT number + 2000000, 'while-s1-down' FROM numbers(5)" >/dev/null
 is "writes go on" "$(query "$S2" "SELECT count() FROM app.events")" "100012"
+# A replicated database answers a DDL query once every replica applied it. With
+# one down that is three minutes and an error, unless the wrapper says otherwise:
+# the replicas that are up from 24.1 (a killed one counts as up until its Keeper
+# session ends), half a minute before.
+ddl_started=$SECONDS
+query "$S2" "CREATE TABLE app.made_while_down (x UInt8) ENGINE = ReplicatedMergeTree ORDER BY x" >/dev/null 2>&1 &&
+	pass "a table is created with a replica down" ||
+	fail "a table is created with a replica down"
+ddl_took=$((SECONDS - ddl_started))
+[ "$ddl_took" -le 45 ] &&
+	pass "and the query does not wait three minutes for the dead replica (${ddl_took}s)" ||
+	fail "and the query does not wait three minutes for the dead replica (${ddl_took}s, limit 45s)"
 if declares_all_replicas "$S2"; then
 	check "all_replicas leaves the dead replica out" eventually 60 answer "$S2" all_replicas "id-$S2"
 else
@@ -484,6 +496,9 @@ check "TLS through the edge verifies against the same CA on the other replica" e
 docker start "$S1" >/dev/null
 check "it comes back healthy" wait_healthy "$S1"
 check "and catches up" eventually 30 count_is "$S1" app.events 100012
+check "and gets the table made while it was down" eventually 30 \
+	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query 'EXISTS TABLE app.made_while_down')\" = 1 ]"
+query "$S2" "DROP TABLE app.made_while_down SYNC" >/dev/null 2>&1
 one_query_reaches "one query reaches it again" 30 "$S2" "id-$S1,id-$S2"
 is "its CA is the same after the restart" "$(fingerprint "$S1" ca.crt)" "$CA"
 is "the second start converted nothing more" "$(docker logs "$S1" 2>&1 | grep -c 'database declared replicated')" "2"

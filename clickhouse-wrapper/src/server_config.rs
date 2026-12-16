@@ -299,23 +299,72 @@ fn render_clusters(own_host: &str, between: &BetweenReplicas) -> String {
     xml
 }
 
+/// The first release whose DDL can wait for the replicas that are up only
+/// (`distributed_ddl_output_mode`, the `_only_active` values).
+const FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY: (u32, u32) = (24, 1);
+
+/// What a DDL query waits for, when it does not wait for the active replicas
+/// only: this long, and then it answers without the replica that is missing.
+const DDL_WAIT_SECONDS: u32 = 30;
+
+/// How a DDL query waits for the other replicas, for every user: settings of
+/// the `default` profile, which every other profile starts from.
+///
+/// A replicated database answers a DDL query once every replica has applied
+/// it, the ones that are down or deleted included: three minutes, then
+/// `TIMEOUT_EXCEEDED`, for a table that was created all the same. From 24.1
+/// the query waits for the replicas that are up, and the answer lists the
+/// other one as queued. Before, the server has no such mode: the query waits
+/// [`DDL_WAIT_SECONDS`] and answers with an empty status for the replica that
+/// did not report.
+///
+/// The mode is `null_status_on_timeout_only_active`, not `throw_only_active`:
+/// 24.1 stops waiting with that one too, and then raises the timeout it did
+/// not wait for.
+///
+/// Nothing is written for a release that cannot be read: a value the server
+/// does not know stops it from starting.
+fn render_ddl_settings(release: Option<(u32, u32)>) -> String {
+    let Some(release) = release else {
+        return String::new();
+    };
+    if release >= FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY {
+        "            <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n"
+            .to_string()
+    } else {
+        format!(
+            "            <distributed_ddl_output_mode>null_status_on_timeout</distributed_ddl_output_mode>\n\
+             \x20           <distributed_ddl_task_timeout>{DDL_WAIT_SECONDS}</distributed_ddl_task_timeout>\n"
+        )
+    }
+}
+
 /// The profile the configured user gets with replication on. It is a profile
 /// of its own, not a setting in `default`: the server recreates a replicated
 /// database's tables on a new replica under the default profile, and with the
 /// restriction there one existing `Log` table would stop that replica from
 /// ever getting the others.
 ///
-/// `experimental_database`: before 24.4 a `Replicated` database is created
-/// only with `allow_experimental_database_replicated` on.
-pub fn render_replication_profile(user: &str, experimental_database: bool) -> String {
-    let experimental = if experimental_database {
+/// Before 24.4 a `Replicated` database is created only with
+/// `allow_experimental_database_replicated` on.
+///
+/// The `default` profile gets how DDL waits ([`render_ddl_settings`]).
+pub fn render_replication_profile(user: &str, release: Option<(u32, u32)>) -> String {
+    let experimental = if release.is_some_and(|release| release < (24, 4)) {
         "            <allow_experimental_database_replicated>1</allow_experimental_database_replicated>\n"
     } else {
         ""
     };
+    let ddl = render_ddl_settings(release);
+    let default_profile = if ddl.is_empty() {
+        String::new()
+    } else {
+        format!("        <default>\n{ddl}        </default>\n")
+    };
     format!(
         "<clickhouse>\n\
          \x20   <profiles>\n\
+         {default_profile}\
          \x20       <{PROFILE}>\n\
          \x20           <profile>default</profile>\n\
          \x20           <database_replicated_allow_only_replicated_engine>1</database_replicated_allow_only_replicated_engine>\n\
@@ -371,8 +420,7 @@ pub fn write(config: &Config, tls: Option<&TlsFiles>, release: Option<(u32, u32)
     if let Some(replication) = &config.replication {
         // The user name becomes an XML element: only a plain one is written.
         if crate::replication::is_plain_name(&replication.user) {
-            let experimental_database = release.is_some_and(|release| release < (24, 4));
-            write_to(Path::new(USERS_D), &render_replication_profile(&replication.user, experimental_database))?;
+            write_to(Path::new(USERS_D), &render_replication_profile(&replication.user, release))?;
         }
     }
     if let Some(tls) = tls {
@@ -611,16 +659,41 @@ mod tests {
 
     #[test]
     fn the_configured_user_gets_the_restricting_profile() {
-        let xml = render_replication_profile("default", false);
+        let xml = render_replication_profile("default", Some((26, 8)));
         assert!(xml.contains("<railway_replicated>\n            <profile>default</profile>"));
         assert!(xml.contains("<default>\n            <profile>railway_replicated</profile>"));
         assert!(!xml.contains("experimental"));
         // Before 24.4 the database engine itself is behind a setting.
-        let old = render_replication_profile("default", true);
+        let old = render_replication_profile("default", Some((24, 3)));
         assert!(old.contains(
             "</database_replicated_allow_only_replicated_engine>\n            \
              <allow_experimental_database_replicated>1</allow_experimental_database_replicated>\n        </railway_replicated>"
         ));
+    }
+
+    #[test]
+    fn ddl_does_not_wait_for_a_replica_that_is_down() {
+        let active_only = "<profiles>\n        <default>\n            \
+             <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n";
+        let xml = render_replication_profile("railway", Some((24, 1)));
+        assert!(xml.contains(&format!(
+            "{active_only}        </default>\n        <railway_replicated>"
+        )));
+        assert!(!xml.contains("distributed_ddl_task_timeout"));
+        // Before 24.1 the server has no such mode: a bounded wait instead.
+        let old = render_replication_profile("railway", Some((23, 12)));
+        assert!(old.contains(
+            "<distributed_ddl_output_mode>null_status_on_timeout</distributed_ddl_output_mode>\n            \
+             <distributed_ddl_task_timeout>30</distributed_ddl_task_timeout>\n        </default>"
+        ));
+        assert!(!old.contains("only_active"));
+    }
+
+    #[test]
+    fn a_release_that_cannot_be_read_gets_no_ddl_setting() {
+        let xml = render_replication_profile("railway", None);
+        assert!(!xml.contains("distributed_ddl"));
+        assert!(xml.contains("<profiles>\n        <railway_replicated>"));
     }
 
     #[test]

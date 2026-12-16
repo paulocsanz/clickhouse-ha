@@ -175,6 +175,14 @@ What turning replication on does to a server that has data, with no query from y
 - A database created later with plain `CREATE DATABASE` is not replicated: it lives on the replica it was created
   on. Create it as `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other
   replicas pick it up within seconds.
+- `CREATE`, `ALTER` and `DROP` do not wait for a replica that is down. Upstream answers such a query once every
+  replica registered for the database has applied it: with one down, or deleted, that is three minutes and
+  `TIMEOUT_EXCEEDED`, for a change that was made all the same. From 24.1 the wrapper sets, in the `default`
+  profile, `distributed_ddl_output_mode = null_status_on_timeout_only_active`: the query waits for the replicas
+  that are up, lists the other one as `QUEUED`, and that one applies the change when it is back. A replica that
+  was killed counts as up until its Keeper session ends, some seconds later. Before 24.1 the server has no such
+  mode; there the query waits 30 seconds (`distributed_ddl_task_timeout`) and answers with an empty status for
+  the replica that did not report (`null_status_on_timeout`).
 
 Turning replication off (removing `CLICKHOUSE_REPLICATION_ENABLED`, which is what reverting the cluster to a
 standalone service does) is the same thing backwards, at the next start:
