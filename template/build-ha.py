@@ -8,7 +8,7 @@ The slot ids are fixed so the file is stable across runs.
 import json
 import pathlib
 
-IMAGE = "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+IMAGE = "ghcr.io/railwayapp-templates/clickhouse-ha:26.8"
 ICON = "https://devicons.railway.app/i/clickhouse.svg"
 MOUNT = "/var/lib/clickhouse"
 # Scheduled volume backups of a replica, as on the stock Postgres templates.
