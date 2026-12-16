@@ -95,7 +95,12 @@
       },
       "volumeMounts": {
         "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a01": {
-          "mountPath": "/var/lib/clickhouse"
+          "mountPath": "/var/lib/clickhouse",
+          "backupSchedules": [
+            "MONTHLY",
+            "WEEKLY",
+            "DAILY"
+          ]
         }
       },
       "replicaConfig": {
@@ -275,7 +280,12 @@
       },
       "volumeMounts": {
         "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a02": {
-          "mountPath": "/var/lib/clickhouse"
+          "mountPath": "/var/lib/clickhouse",
+          "backupSchedules": [
+            "MONTHLY",
+            "WEEKLY",
+            "DAILY"
+          ]
         }
       },
       "replicaConfig": {

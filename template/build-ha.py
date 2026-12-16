@@ -11,6 +11,8 @@ import pathlib
 IMAGE = "ghcr.io/paulocsanz/clickhouse-ha:26.8"
 ICON = "https://devicons.railway.app/i/clickhouse.svg"
 MOUNT = "/var/lib/clickhouse"
+# Scheduled volume backups of a replica, as on the stock Postgres templates.
+BACKUPS = ["MONTHLY", "WEEKLY", "DAILY"]
 ROOT = "ClickHouse-1"
 ROOT_ID = "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a01"
 REPLICA_ID = "0c1f6a52-6f0e-4f5e-9d53-5a2f0f3c9a02"
@@ -109,7 +111,7 @@ def data_node(slot_id, name, variables, badge_variant, **extra):
         "deploy": {"requiredMountPath": MOUNT, "restartPolicyType": "ALWAYS"},
         "source": {"image": IMAGE},
         "variables": variables,
-        "volumeMounts": {slot_id: {"mountPath": MOUNT}},
+        "volumeMounts": {slot_id: {"mountPath": MOUNT, "backupSchedules": BACKUPS}},
         "replicaConfig": {"scalable": True, "minReplicas": 1, "maxReplicas": 5},
         "clusterDisplay": {"badge": "Replica", "badgeVariant": badge_variant},
         **extra,

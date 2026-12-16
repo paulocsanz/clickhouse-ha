@@ -75,7 +75,12 @@
       "networking": {},
       "volumeMounts": {
         "ed9c447c-d34d-4f69-9c02-2c463c3c15db": {
-          "mountPath": "/var/lib/clickhouse"
+          "mountPath": "/var/lib/clickhouse",
+          "backupSchedules": [
+            "MONTHLY",
+            "WEEKLY",
+            "DAILY"
+          ]
         }
       },
       "databaseSpec": {
