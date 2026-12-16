@@ -177,7 +177,7 @@ What turning replication on does to a server that has data, with no query from y
   |---|---|
   | `ENGINE = ReplicatedMergeTree`, with or without a Keeper path and a replica name | Replicated. From 24.9 the table lives under the server's own path whatever path was written; up to 24.8, under the path written |
   | `ON CLUSTER <name>` | From 26.1, dropped whatever the name, `'{cluster}'` and `default` included: the database already runs the statement on every replica. Before 26.1 the server takes only the database's own name (`ON CLUSTER railway` for a table in `railway`) and refuses any other (`ON CLUSTER is not allowed for Replicated database`); it has no setting for that |
-  | `ENGINE = MergeTree` | Refused by the official server (`Only tables with a replicated engine ... are allowed in a Replicated database`): the table would hold different rows on each replica, and the official binary has no setting that turns the engine into its replicated form |
+  | `ENGINE = MergeTree`, or another engine of that family | On an image with Railway's build of the server (below): created with the `Replicated` engine of the same name, arguments kept, the inner table of a materialized view included. On an image with the official binary: refused (`Only tables with a replicated engine ... are allowed in a Replicated database`), because the table would hold different rows on each replica and the official binary has no setting that turns the engine into its replicated form |
   | `ENGINE = Distributed` | Refused the same way up to 26.10; 26.11 takes it. From 26.3 the database's cluster is declared with `internal_replication`, so an `INSERT` through a `Distributed` table over it (`Distributed(railway, railway, <table>)` for a table in `railway`) writes each row once on every replica. There is one shard: reading and writing the table itself does the same |
 
 - The macro `cluster` is declared from 24.9, for paths like `/clickhouse/tables/{cluster}/{shard}/{table}`:
@@ -313,6 +313,41 @@ test/e2e-ha.sh
 `CLICKHOUSE_VERSION` (build argument, default `26.8`) picks the upstream tag. The e2e builds the image and runs
 every scenario against real containers; it removes what it creates. `e2e-ha.sh` does the same for a cluster: Keeper,
 a standalone server with data turned into a replica, more replicas, the edge, and a node of each kind dying.
+
+### Railway's build of the server
+
+The official server refuses `ENGINE = MergeTree` in a replicated database, and an application written for one
+server writes exactly that. ClickHouse Cloud turns the engine into its replicated form inside the server; the
+open-source binary has the setting for it (`cloud_mode_engine`) and no code behind it. An image built with
+`--build-arg CLICKHOUSE_ENGINE=railway --build-arg CLICKHOUSE_ENGINE_IMAGE=<image with the binary at /clickhouse>`
+carries the same release compiled with that one change:
+
+- It acts only where the official server refuses the table: `database_replicated_allow_only_replicated_engine = 1`
+  (the profile of `CLICKHOUSE_USER`), a `Replicated` database, a `CREATE` that is not an `ATTACH` and not temporary.
+- An engine whose name ends in `MergeTree` and has a `Replicated` twin gets that twin; its arguments stay
+  (`ReplacingMergeTree(ver)` becomes `ReplicatedReplacingMergeTree(ver)`). `Log`, `Memory`, `Distributed` and
+  the rest are untouched.
+- `SET cloud_mode_engine = 0` turns it off for a query, from 24.8. 23.3 has no such setting and no switch.
+- A database that is not replicated, and a standalone server, behave as the official binary does.
+- The build is not the official one's profile (no ThinLTO, no PGO). The image fails to build unless the
+  binary reports the release of the upstream image it replaces and offers everything that image's binary
+  offers by name: functions, table engines and table functions, database engines, formats, data types,
+  settings, and the optional parts it was built with (`clickhouse-wrapper/engine-features.sh`).
+
+The file `/usr/share/clickhouse-wrapper/engine` holds `railway` in such an image; the cluster suite reads it and
+checks the behaviour above instead of the refusal.
+
+The change and the way the binary is built are in `engine/`: `make-patch.py` writes the edit into a checkout of
+the release (one function in `src/Interpreters/InterpreterCreateQuery.cpp`, spelled the way that release spells
+settings), and `build-release.sh` compiles it inside a builder image, for amd64 or arm64:
+
+```sh
+docker volume create ch-engine
+docker build --build-arg LLVM_VERSION=19 -t ch-engine-builder:19 engine/builder   # the compiler the release was made with
+docker run --rm -v ch-engine:/work -v "$PWD/engine:/patch:ro" -e TAG=v24.12.6.70-stable -e TARGET=x86_64 \
+  ch-engine-builder:19 bash -c 'cp /patch/build-release.sh /tmp/b.sh && bash /tmp/b.sh'
+# /work/out/v24.12.6.70-stable/x86_64/clickhouse, and engine.patch beside it
+```
 
 ### Upstream versions
 
