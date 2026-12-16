@@ -8,7 +8,7 @@
         "restartPolicyType": "ALWAYS"
       },
       "source": {
-        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+        "image": "ghcr.io/railwayapp-templates/clickhouse-ha:26.8"
       },
       "variables": {
         "CLICKHOUSE_USER": {
@@ -197,7 +197,7 @@
         "restartPolicyType": "ALWAYS"
       },
       "source": {
-        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+        "image": "ghcr.io/railwayapp-templates/clickhouse-ha:26.8"
       },
       "variables": {
         "CLICKHOUSE_USER": {
@@ -308,7 +308,7 @@
         "restartPolicyType": "ALWAYS"
       },
       "source": {
-        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+        "image": "ghcr.io/railwayapp-templates/clickhouse-ha:26.8"
       },
       "variables": {
         "CLICKHOUSE_MODE": {
@@ -351,7 +351,7 @@
         "restartPolicyType": "ALWAYS"
       },
       "source": {
-        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+        "image": "ghcr.io/railwayapp-templates/clickhouse-ha:26.8"
       },
       "variables": {
         "CLICKHOUSE_MODE": {
@@ -386,7 +386,7 @@
         "restartPolicyType": "ALWAYS"
       },
       "source": {
-        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+        "image": "ghcr.io/railwayapp-templates/clickhouse-ha:26.8"
       },
       "variables": {
         "CLICKHOUSE_MODE": {
@@ -421,7 +421,7 @@
         "restartPolicyType": "ALWAYS"
       },
       "source": {
-        "image": "ghcr.io/paulocsanz/clickhouse-ha:26.8"
+        "image": "ghcr.io/railwayapp-templates/clickhouse-ha:26.8"
       },
       "variables": {
         "CLICKHOUSE_MODE": {
