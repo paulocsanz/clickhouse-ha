@@ -4,6 +4,7 @@
 #   test/e2e.sh                 build the image, then run every scenario
 #   IMAGE=<tag> test/e2e.sh     run against an image that is already built
 #   CLICKHOUSE_VERSION=26.8     upstream version to build on
+#   ADMIN_USER=railway          the user the servers are made with (CLICKHOUSE_USER); default without it
 #
 # Every container and volume carries the label and name prefix below and is
 # removed on exit. Nothing else on the Docker host is touched.
@@ -15,6 +16,7 @@ PREFIX="chw-e2e-$$"
 LABEL="clickhouse-wrapper-e2e=$$"
 PASSWORD="e2e-first-password"
 ROTATED="e2e-second-password"
+ADMIN="${ADMIN_USER:-default}"
 FAILURES=0
 
 if [ -z "${IMAGE:-}" ]; then
@@ -45,7 +47,7 @@ start() { # start <name> <volume> [docker run args...]
 	local name=$1 volume=$2
 	shift 2
 	docker run -d --label "$LABEL" --name "$name" --ulimit nofile=262144:262144 \
-		-v "$volume:/var/lib/clickhouse" "$@" "$IMAGE" >/dev/null
+		-v "$volume:/var/lib/clickhouse" ${ADMIN_USER:+-e "CLICKHOUSE_USER=$ADMIN_USER"} "$@" "$IMAGE" >/dev/null
 }
 
 http_status() { # http_status <container> <url>
@@ -60,11 +62,12 @@ wait_healthy() { # wait_healthy <container>
 	return 1
 }
 
-# Every client call unsets CLICKHOUSE_PASSWORD first: the client of 23.3 takes
-# the password from that variable of the container over its own --password, so
-# a wrong password, or another user's, would log in as the default user's.
+# Every client call unsets CLICKHOUSE_USER and CLICKHOUSE_PASSWORD first: the
+# client of 23.3 takes both from the container's variables over its own --user
+# and --password, so a wrong password, or another user, would log in as the
+# configured user.
 query() { # query <container> <password> <sql>
-	docker exec "$1" env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password "$2" --query "$3"
+	docker exec "$1" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --user $ADMIN --password "$2" --query "$3"
 }
 
 ttl_days() { # ttl_days <container> <password> <system table>: the days of its TTL, empty without one
@@ -87,7 +90,7 @@ upstream_skips_init() { # upstream_skips_init <container>: at its first start on
 }
 
 reads_as() { # reads_as <container> <user> <password>: the rows of app.t that user sees
-	docker exec "$1" env -u CLICKHOUSE_PASSWORD clickhouse-client --user "$2" --password "$3" --query "SELECT count() FROM app.t" 2>/dev/null
+	docker exec "$1" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --user "$2" --password "$3" --query "SELECT count() FROM app.t" 2>/dev/null
 }
 
 fingerprint() { # fingerprint <container> <file>
@@ -113,8 +116,8 @@ check "/health answers 200" wait_healthy "$A"
 [ "$(docker exec "$A" wget -qO- http://127.0.0.1:8080/role)" = '{"role":"primary"}' ] &&
 	pass "/role answers primary" || fail "/role answers primary"
 [ "$(query "$A" "$PASSWORD" "SELECT 1")" = "1" ] && pass "the password works" || fail "the password works"
-check "a wrong password is refused" bash -c "! docker exec $A env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password wrong --query 'SELECT 1'"
-check "an empty password is refused" bash -c "! docker exec $A env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password '' --query 'SELECT 1'"
+check "a wrong password is refused" bash -c "! docker exec $A env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --user $ADMIN --password wrong --query 'SELECT 1'"
+check "an empty password is refused" bash -c "! docker exec $A env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --user $ADMIN --password '' --query 'SELECT 1'"
 if upstream_skips_init "$A"; then
 	query "$A" "$PASSWORD" "CREATE DATABASE app" &&
 		pass "upstream's entrypoint of this release makes no CLICKHOUSE_DB on a fresh volume: made by hand" ||
@@ -148,14 +151,14 @@ check "HTTPS on 8443 verifies against the CA on the volume" \
 check "the certificate covers the private domain" \
 	bash -c "docker exec $A openssl x509 -noout -ext subjectAltName -in $TLS/server.crt | grep -q 'DNS:clickhouse.railway.internal'"
 check "the native TLS port takes queries" \
-	docker exec "$A" env -u CLICKHOUSE_PASSWORD clickhouse-client --secure --port 9440 --host localhost \
-	--accept-invalid-certificate --user default --password "$PASSWORD" --query "SELECT 1"
+	docker exec "$A" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --secure --port 9440 --host localhost \
+	--accept-invalid-certificate --user $ADMIN --password "$PASSWORD" --query "SELECT 1"
 check "the server key is not world-readable" \
 	bash -c "[ \"\$(docker exec $A stat -c %a $TLS/server.key)\" = 600 ]"
 # With CLICKHOUSE_HOST set, as the template sets it, the client goes to that
 # host and tries TLS first.
-[ "$(docker exec -e CLICKHOUSE_HOST=clickhouse.railway.internal "$A" env -u CLICKHOUSE_PASSWORD clickhouse-client \
-	--user default --password "$PASSWORD" --query "SELECT 1")" = "1" ] &&
+[ "$(docker exec -e CLICKHOUSE_HOST=clickhouse.railway.internal "$A" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client \
+	--user $ADMIN --password "$PASSWORD" --query "SELECT 1")" = "1" ] &&
 	[ "$(docker logs "$A" 2>&1 | grep -c 'alert unknown ca')" = 0 ] &&
 	pass "clickhouse-client in the container trusts the certificate" ||
 	fail "clickhouse-client in the container trusts the certificate"
@@ -173,7 +176,7 @@ start "$PREFIX-b" "$VOLUME" -e "CLICKHOUSE_PASSWORD=$ROTATED" \
 B="$PREFIX-b"
 check "/health answers 200" wait_healthy "$B"
 [ "$(query "$B" "$ROTATED" "SELECT count() FROM app.t")" = "1000" ] && pass "data survives, the new password works" || fail "data survives, the new password works"
-check "the old password is refused" bash -c "! docker exec $B env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password $PASSWORD --query 'SELECT 1'"
+check "the old password is refused" bash -c "! docker exec $B env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --user $ADMIN --password $PASSWORD --query 'SELECT 1'"
 [ "$(fingerprint "$B" ca.crt)" = "$CA_BEFORE" ] && pass "the CA is kept" || fail "the CA is kept"
 [ "$(fingerprint "$B" server.crt)" != "$CERT_BEFORE" ] && pass "a new domain reissues the server certificate" || fail "a new domain reissues the server certificate"
 check "the reissued certificate covers the proxy domain and still verifies" \
@@ -244,7 +247,7 @@ docker logs "$D" 2>&1 | grep 'Failed to flush system log\|"level":"error"' | gre
 # The same server was started with CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0. Asked
 # last: the refusal is an error in its log.
 check "user management the operator turned off stays off" bash -c \
-	"docker exec $D env -u CLICKHOUSE_PASSWORD clickhouse-client --user default --password $PASSWORD --query \"CREATE USER nobody IDENTIFIED BY 'nobody-pass-1'\" 2>&1 | grep -q 'Not enough privileges'"
+	"docker exec $D env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --user $ADMIN --password $PASSWORD --query \"CREATE USER nobody IDENTIFIED BY 'nobody-pass-1'\" 2>&1 | grep -q 'Not enough privileges'"
 
 echo "== another retention on the same volume"
 docker stop -t 60 "$D" >/dev/null
