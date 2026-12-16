@@ -118,6 +118,35 @@ query() { # query <container> <sql>: on that node itself, not through CLICKHOUSE
 	docker exec "$1" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password "$PASSWORD" --query "$2"
 }
 
+# For a wait whose length is the amount of work, not a number of seconds: a
+# table comes back part by part, and how long a part takes is the machine's
+# business. It ends when /health answers 200 and fails only when what the
+# command prints has not changed for that many rounds in a row.
+wait_healthy_while() { # wait_healthy_while <container> <rounds without change> <command printing the progress...>
+	local container=$1 limit=$2 now last="" idle=0
+	shift 2
+	while [ "$idle" -lt "$limit" ]; do
+		[ "$(http_status "$container" http://127.0.0.1:8080/health)" = "200" ] && return 0
+		now=$("$@" 2>/dev/null)
+		if [ "$now" != "$last" ]; then
+			last=$now
+			idle=0
+		else
+			idle=$((idle + 1))
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+detached_in() { # detached_in <container> <table data path>: how many entries its detached/ holds
+	docker exec "$1" sh -c "ls $2detached 2>/dev/null | wc -l"
+}
+
+rows_in() { # rows_in <container> <table>
+	query "$1" "SELECT count() FROM $2"
+}
+
 eventually() { # eventually <seconds> <command...>: until it prints something truthy
 	local seconds=$1
 	shift
@@ -661,7 +690,7 @@ for _ in $(seq 1 600); do
 done
 is "it was killed with parts still in detached/" "$killed" "yes"
 docker start "$S1" >/dev/null
-check "/health answers 200 again" wait_healthy "$S1" 240
+check "/health answers 200 again" wait_healthy_while "$S1" 180 detached_in "$S1" "$MANY_DIR"
 is "and by then every row is back" "$(query "$S1" "SELECT count(), sum(id) FROM app.many" | tr '\t' ' ')" "600 179700"
 is "nothing of the table is left in detached/" "$(query "$S1" "SELECT count() FROM system.detached_parts WHERE table = 'many'")" "0"
 is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
@@ -671,7 +700,7 @@ grep -q 'a conversion was stopped halfway' <<<"$S1_LOG" &&
 	fail "the log says a conversion was stopped halfway"
 is "the record of unfinished conversions is gone" "$(docker exec "$S1" sh -c 'ls /var/lib/clickhouse/railway-conversions-pending 2>/dev/null | wc -l')" "0"
 member "$S2"
-check "a new replica is healthy" wait_healthy "$S2"
+check "a new replica is healthy" wait_healthy_while "$S2" 180 rows_in "$S2" app.many
 check "and has every row" eventually 60 count_is "$S2" app.many 600
 
 echo
