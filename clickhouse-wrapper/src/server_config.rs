@@ -31,6 +31,13 @@
 //!   credential. A drop-in in `users.d` makes a replicated database refuse a
 //!   table that would not replicate (`ENGINE = MergeTree`): the table would
 //!   exist on every replica with different rows on each.
+//! - **SQL written for a cluster made by hand**, with replication on, as far
+//!   as the release has a setting for it (see `render_replication_profile`
+//!   and [`BetweenReplicas::cluster_macro`]): a Keeper path written in the
+//!   statement is replaced by the server's own, `ON CLUSTER` on a table of a
+//!   replicated database is dropped, the macro `cluster` exists, and a
+//!   `Distributed` table over a database's cluster writes each row once
+//!   (`render_clusters`).
 //! - **A way to query every replica**, with replication on. Upstream gives
 //!   the replicas of a replicated database no credential for each other
 //!   (`default` with an empty password), and before 25.10 lists them by the
@@ -85,6 +92,22 @@ const FIRST_RELEASE_WITH_DISCOVERY: (u32, u32) = (24, 1);
 /// The last release on which it is declared: the last one that re-reads the
 /// list of replicas on a timer.
 const LAST_RELEASE_WITH_DISCOVERY: (u32, u32) = (25, 11);
+/// The first release whose `database_replicated_allow_replicated_engine_arguments`
+/// has the value 2, "take the arguments and use the default path instead".
+/// Up to 24.8 the setting is a switch that is on: the path in the statement
+/// is the table's path, and is stored with its macros unexpanded.
+const FIRST_RELEASE_THAT_REPLACES_ENGINE_ARGUMENTS: (u32, u32) = (24, 9);
+/// The first release with `ignore_on_cluster_for_replicated_database` (not on
+/// 25.12, there on 26.1). A profile that names a setting the server does not
+/// know stops the server.
+const FIRST_RELEASE_THAT_IGNORES_ON_CLUSTER: (u32, u32) = (26, 1);
+/// The first release whose replicated databases know the setting
+/// `internal_replication` (not in 26.2.19, there in 26.3.1.896, the first
+/// 26.3). An older server starts with the setting in its configuration, then
+/// answers every `CREATE DATABASE ... ENGINE = Replicated` with `Unknown
+/// setting 'internal_replication'` (code 115, on 26.1.12 and 26.2.19), and the
+/// replica never becomes healthy.
+const FIRST_RELEASE_WITH_INTERNAL_REPLICATION: (u32, u32) = (26, 3);
 pub const HTTPS_PORT: u16 = 8443;
 pub const NATIVE_TLS_PORT: u16 = 9440;
 
@@ -162,7 +185,7 @@ pub fn render(
         ));
     }
     if let Some((replication, between)) = replication {
-        xml.push_str(&render_replication(replication));
+        xml.push_str(&render_replication(replication, between.cluster_macro(replication.database.as_deref())));
         xml.push_str(&render_clusters(&replication.interserver_host, between));
     }
     if keeper_writes {
@@ -172,7 +195,7 @@ pub fn render(
     xml
 }
 
-fn render_replication(replication: &ReplicationConfig) -> String {
+fn render_replication(replication: &ReplicationConfig, cluster_macro: Option<&str>) -> String {
     let mut xml = String::from("    <zookeeper>\n");
     for (host, port) in &replication.keeper_hosts {
         xml.push_str(&format!(
@@ -189,10 +212,14 @@ fn render_replication(replication: &ReplicationConfig) -> String {
         ));
     }
     xml.push_str("    </zookeeper>\n");
+    let cluster_macro = cluster_macro
+        .map(|cluster| format!("        <cluster>{}</cluster>\n", escape(cluster)))
+        .unwrap_or_default();
     xml.push_str(&format!(
         "    <macros>\n\
          \x20       <shard>1</shard>\n\
          \x20       <replica>{}</replica>\n\
+         {cluster_macro}\
          \x20   </macros>\n\
          \x20   <interserver_http_host>{}</interserver_http_host>\n\
          \x20   <interserver_http_credentials>\n\
@@ -216,6 +243,11 @@ pub struct BetweenReplicas {
     pub secret: String,
     /// Whether the cluster `all_replicas` is declared.
     pub discovery: bool,
+    /// Whether the macro `cluster` is declared (see [`Self::cluster_macro`]).
+    pub names_a_cluster: bool,
+    /// Whether the cluster of a replicated database is declared as one that
+    /// replicates by itself (see `render_clusters`).
+    pub internal_replication: bool,
 }
 
 impl BetweenReplicas {
@@ -227,6 +259,37 @@ impl BetweenReplicas {
             discovery: release.is_some_and(|release| {
                 (FIRST_RELEASE_WITH_DISCOVERY..=LAST_RELEASE_WITH_DISCOVERY).contains(&release)
             }),
+            names_a_cluster: release.is_some_and(|release| release >= FIRST_RELEASE_THAT_REPLACES_ENGINE_ARGUMENTS),
+            internal_replication: release.is_some_and(|release| release >= FIRST_RELEASE_WITH_INTERNAL_REPLICATION),
+        }
+    }
+
+    /// What the macro `cluster` expands to: the cluster that reaches every
+    /// replica on this release, `all_replicas` where it is declared and the
+    /// one named after `database` (`CLICKHOUSE_DB`) after that. SQL written
+    /// for a cluster made by hand uses the macro in Keeper paths
+    /// (`/clickhouse/tables/{cluster}/{shard}/{table}`) and in `CREATE
+    /// DATABASE ... ON CLUSTER '{cluster}'`; without it both fail with "No
+    /// macro 'cluster' in config". It does not make `ON CLUSTER '{cluster}'`
+    /// work on a table of a replicated database: before 26.1 the server
+    /// compares the clause as written with the database's name, and from 26.1
+    /// the profile drops the clause unread. Nor is it one spelling for
+    /// `clusterAllReplicas`: 26.8 does not expand it there.
+    ///
+    /// The value changes at 25.12, so it must never reach a table's stored
+    /// Keeper path: the table would look for its rows somewhere else after
+    /// the upgrade. That is why the macro is declared only where the server
+    /// replaces a path written in the statement with its own (from 24.9, see
+    /// `render_replication_profile`); up to 24.8 the path is stored as
+    /// written, `{cluster}` included. `None` as well when the release could
+    /// not be read, and from 25.12 without a `CLICKHOUSE_DB`: no other
+    /// cluster reaches every replica there (`default` is upstream's cluster
+    /// of one local node).
+    pub fn cluster_macro<'a>(&self, database: Option<&'a str>) -> Option<&'a str> {
+        match (self.names_a_cluster, self.discovery) {
+            (false, _) => None,
+            (true, true) => Some(CLUSTER_NAME),
+            (true, false) => database,
         }
     }
 }
@@ -253,6 +316,14 @@ pub fn server_release() -> Option<(u32, u32)> {
 ///   for the cluster ClickHouse names after the database. From 25.10 that
 ///   cluster lists the replicas by `interserver_http_host`; before, by the
 ///   container's hostname, and no setting changes that.
+///
+///   From 26.3 that cluster is declared as replicating by itself
+///   (`internal_replication`): an `INSERT` through a `Distributed` table over
+///   it goes to one replica, and the replicated table carries the rows to the
+///   others. Without it the insert goes to every replica and each copy is
+///   replicated again: 50 rows written to the table and 10 through a
+///   `Distributed` one counted 70 on each replica of a 26.11 without it, 60
+///   with it.
 /// - `all_replicas`, from 24.1 to 25.11: each replica registers `own_host` and its
 ///   native port in Keeper for as long as its session there lives, so the
 ///   cluster is the replicas that are up. The server reads `<discovery>`
@@ -269,9 +340,15 @@ pub fn server_release() -> Option<(u32, u32)> {
 /// standalone server (`Distributed('default', ...)`) expect the stock one, a
 /// single local node.
 fn render_clusters(own_host: &str, between: &BetweenReplicas) -> String {
+    let internal_replication = if between.internal_replication {
+        "        <internal_replication>true</internal_replication>\n"
+    } else {
+        ""
+    };
     let mut xml = format!(
         "    <database_replicated>\n\
          \x20       <collection_name>{CLUSTER_COLLECTION}</collection_name>\n\
+         {internal_replication}\
          \x20   </database_replicated>\n\
          \x20   <named_collections>\n\
          \x20       <{CLUSTER_COLLECTION}>\n\
@@ -345,16 +422,47 @@ fn render_ddl_settings(release: Option<(u32, u32)>) -> String {
 /// restriction there one existing `Log` table would stop that replica from
 /// ever getting the others.
 ///
+/// Next to the restriction, what lets SQL written for a cluster made by hand
+/// run here. Each setting only where the release has it, since a profile
+/// with a setting the server does not know stops the server; a release that
+/// could not be read gets none of the gated ones.
+///
+/// - `database_replicated_allow_replicated_engine_arguments = 2`, from 24.9:
+///   `ReplicatedMergeTree('/clickhouse/tables/{shard}/...', '{replica}')` is
+///   taken, and the table gets the server's own path, not the one written.
+///   From 24.9 the server's default refuses such a statement. Up to 24.8 the
+///   setting is a switch that is already on (the path written is the path
+///   used), so nothing is set there.
+/// - `ignore_on_cluster_for_replicated_database`, from 26.1: `ON CLUSTER
+///   <any name>` on a table of a replicated database is dropped, since the
+///   database already runs the statement on every replica. Before 26.1 the
+///   server takes only the database's own name there and refuses any other,
+///   the macro `cluster` included, and has no setting for it.
+///
 /// Before 24.4 a `Replicated` database is created only with
 /// `allow_experimental_database_replicated` on.
 ///
 /// The `default` profile gets how DDL waits ([`render_ddl_settings`]).
 pub fn render_replication_profile(user: &str, release: Option<(u32, u32)>) -> String {
-    let experimental = if release.is_some_and(|release| release < (24, 4)) {
-        "            <allow_experimental_database_replicated>1</allow_experimental_database_replicated>\n"
-    } else {
-        ""
-    };
+    let from = |first: (u32, u32)| release.is_some_and(|release| release >= first);
+    let mut settings = String::from(
+        "            <database_replicated_allow_only_replicated_engine>1</database_replicated_allow_only_replicated_engine>\n",
+    );
+    if from(FIRST_RELEASE_THAT_REPLACES_ENGINE_ARGUMENTS) {
+        settings.push_str(
+            "            <database_replicated_allow_replicated_engine_arguments>2</database_replicated_allow_replicated_engine_arguments>\n",
+        );
+    }
+    if from(FIRST_RELEASE_THAT_IGNORES_ON_CLUSTER) {
+        settings.push_str(
+            "            <ignore_on_cluster_for_replicated_database>1</ignore_on_cluster_for_replicated_database>\n",
+        );
+    }
+    if release.is_some_and(|release| release < (24, 4)) {
+        settings.push_str(
+            "            <allow_experimental_database_replicated>1</allow_experimental_database_replicated>\n",
+        );
+    }
     let ddl = render_ddl_settings(release);
     let default_profile = if ddl.is_empty() {
         String::new()
@@ -367,8 +475,7 @@ pub fn render_replication_profile(user: &str, release: Option<(u32, u32)>) -> St
          {default_profile}\
          \x20       <{PROFILE}>\n\
          \x20           <profile>default</profile>\n\
-         \x20           <database_replicated_allow_only_replicated_engine>1</database_replicated_allow_only_replicated_engine>\n\
-         {experimental}\
+         {settings}\
          \x20       </{PROFILE}>\n\
          \x20   </profiles>\n\
          \x20   <users>\n\
@@ -631,6 +738,25 @@ mod tests {
     }
 
     #[test]
+    fn the_cluster_of_a_replicated_database_replicates_by_itself_from_26_3() {
+        let block = |release| {
+            let xml = render_clusters("ch-1.internal", &BetweenReplicas::new("derived".into(), release));
+            let (start, end) = (xml.find("<database_replicated>").unwrap(), xml.find("</database_replicated>").unwrap());
+            xml[start..end].split_whitespace().collect::<Vec<_>>().join("")
+        };
+        const WITHOUT: &str = "<database_replicated><collection_name>railway_cluster</collection_name>";
+        const WITH: &str = "<database_replicated><collection_name>railway_cluster</collection_name>\
+                            <internal_replication>true</internal_replication>";
+        // A server that does not know the setting must not be handed it.
+        for release in [Some((23, 3)), Some((25, 8)), Some((26, 1)), Some((26, 2)), None] {
+            assert_eq!(block(release), WITHOUT);
+        }
+        for release in [Some((26, 3)), Some((26, 8)), Some((26, 11))] {
+            assert_eq!(block(release), WITH);
+        }
+    }
+
+    #[test]
     fn a_server_before_23_8_is_made_to_read_its_certificate_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DROP_IN_NAME);
@@ -659,16 +785,111 @@ mod tests {
 
     #[test]
     fn the_configured_user_gets_the_restricting_profile() {
-        let xml = render_replication_profile("default", Some((26, 8)));
+        let xml = render_replication_profile("default", Some((24, 8)));
         assert!(xml.contains("<railway_replicated>\n            <profile>default</profile>"));
         assert!(xml.contains("<default>\n            <profile>railway_replicated</profile>"));
+        assert!(xml.contains(
+            "<database_replicated_allow_only_replicated_engine>1</database_replicated_allow_only_replicated_engine>"
+        ));
         assert!(!xml.contains("experimental"));
         // Before 24.4 the database engine itself is behind a setting.
         let old = render_replication_profile("default", Some((24, 3)));
         assert!(old.contains(
-            "</database_replicated_allow_only_replicated_engine>\n            \
-             <allow_experimental_database_replicated>1</allow_experimental_database_replicated>\n        </railway_replicated>"
+            "<allow_experimental_database_replicated>1</allow_experimental_database_replicated>\n        </railway_replicated>"
         ));
+        assert!(!render_replication_profile("default", Some((24, 4))).contains("experimental"));
+        assert!(!render_replication_profile("default", None).contains("experimental"));
+    }
+
+    #[test]
+    fn the_profile_takes_sql_written_for_a_cluster_made_by_hand_where_the_release_can() {
+        const ARGUMENTS: &str =
+            "<database_replicated_allow_replicated_engine_arguments>2</database_replicated_allow_replicated_engine_arguments>";
+        const ON_CLUSTER: &str = "<ignore_on_cluster_for_replicated_database>1</ignore_on_cluster_for_replicated_database>";
+        let has = |release, setting: &str| render_replication_profile("railway", release).contains(setting);
+        // The default engine is the server's own: with a replicated one, a
+        // table with no ENGINE in a database that is not replicated fails.
+        for release in [Some((23, 3)), Some((24, 8)), Some((25, 8)), Some((26, 11)), None] {
+            assert!(!has(release, "default_table_engine"));
+        }
+        // Up to 24.8 the arguments setting is a switch that is on, and has no value 2.
+        assert!(!has(Some((23, 3)), ARGUMENTS));
+        assert!(!has(Some((24, 8)), ARGUMENTS));
+        assert!(has(Some((24, 9)), ARGUMENTS));
+        assert!(has(Some((25, 8)), ARGUMENTS));
+        assert!(has(Some((26, 11)), ARGUMENTS));
+        // 25.12 does not know the ON CLUSTER setting and would not start with it.
+        assert!(!has(Some((24, 9)), ON_CLUSTER));
+        assert!(!has(Some((25, 8)), ON_CLUSTER));
+        assert!(!has(Some((25, 12)), ON_CLUSTER));
+        assert!(has(Some((26, 1)), ON_CLUSTER));
+        assert!(has(Some((26, 8)), ON_CLUSTER));
+        // A release that cannot be read gets no setting an older server would not know.
+        assert!(!has(None, ARGUMENTS));
+        assert!(!has(None, ON_CLUSTER));
+        // No setting of the profile lands in the default one, which holds
+        // only how DDL waits: replica recovery runs under it.
+        let xml = render_replication_profile("railway", Some((26, 8)));
+        let (start, end) = (xml.find("<default>").unwrap(), xml.find("</default>").unwrap());
+        let default_profile = &xml[start..end];
+        assert!(default_profile.contains("distributed_ddl_output_mode"));
+        assert!(!default_profile.contains("database_replicated_allow"));
+        assert!(!default_profile.contains("ignore_on_cluster"));
+        assert_eq!(xml.matches(ARGUMENTS).count(), 1);
+        assert_eq!(xml.matches(ON_CLUSTER).count(), 1);
+    }
+
+    #[test]
+    fn the_macro_cluster_names_the_cluster_that_reaches_every_replica() {
+        let named = |release, database| {
+            BetweenReplicas::new("derived".into(), release).cluster_macro(database).map(str::to_owned)
+        };
+        // Up to 24.8 a path written in a statement is stored as written: no
+        // macro whose value changes later may be in it.
+        assert_eq!(named(Some((23, 3)), Some("railway")), None);
+        assert_eq!(named(Some((24, 1)), Some("railway")), None);
+        assert_eq!(named(Some((24, 8)), Some("railway")), None);
+        // Where all_replicas is declared, it is the one.
+        assert_eq!(named(Some((24, 9)), Some("railway")).as_deref(), Some("all_replicas"));
+        assert_eq!(named(Some((25, 11)), Some("railway")).as_deref(), Some("all_replicas"));
+        assert_eq!(named(Some((25, 11)), None).as_deref(), Some("all_replicas"));
+        // From 25.12, the cluster of the configured database.
+        assert_eq!(named(Some((25, 12)), Some("railway")).as_deref(), Some("railway"));
+        assert_eq!(named(Some((26, 11)), Some("railway")).as_deref(), Some("railway"));
+        assert_eq!(named(Some((26, 11)), None), None);
+        assert_eq!(named(None, Some("railway")), None);
+    }
+
+    #[test]
+    fn the_macro_cluster_is_written_next_to_shard_and_replica() {
+        let replication = ReplicationConfig {
+            keeper_hosts: vec![("k1.internal".into(), 9181)],
+            replica: "svc-1".into(),
+            interserver_host: "ch-1.internal".into(),
+            interserver_password: "secret".into(),
+            keeper_password: None,
+            join_only: false,
+            ca_host: None,
+            database: Some("a<b".into()),
+            max_delay_secs: 60,
+            user: "railway".into(),
+            password: "pw".into(),
+        };
+        let macros = |release| {
+            let between = BetweenReplicas::new("derived".into(), release);
+            let xml = render("information", None, None, Some((&replication, &between)), false);
+            let (start, end) = (xml.find("<macros>").unwrap(), xml.find("</macros>").unwrap());
+            xml[start..end].split_whitespace().collect::<Vec<_>>().join("")
+        };
+        assert_eq!(macros(Some((24, 8))), "<macros><shard>1</shard><replica>svc-1</replica>");
+        assert_eq!(
+            macros(Some((25, 8))),
+            "<macros><shard>1</shard><replica>svc-1</replica><cluster>all_replicas</cluster>"
+        );
+        assert_eq!(macros(Some((26, 8))), "<macros><shard>1</shard><replica>svc-1</replica><cluster>a&lt;b</cluster>");
+        let unnamed = ReplicationConfig { database: None, ..replication.clone() };
+        let between = BetweenReplicas::new("derived".into(), Some((26, 8)));
+        assert!(!render("information", None, None, Some((&unnamed, &between)), false).contains("<cluster>"));
     }
 
     #[test]

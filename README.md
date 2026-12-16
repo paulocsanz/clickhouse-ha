@@ -170,8 +170,19 @@ What turning replication on does to a server that has data, with no query from y
   left, with `/health` at 503 until every row is back.
 - Tables of other engines (`Log`, `Join`, ...) cannot replicate: each replica has the table, only the first one
   has the rows.
-- `CREATE TABLE ... ENGINE = MergeTree` in a replicated database is refused for `CLICKHOUSE_USER`, because the table
-  would hold different rows on each replica. Use `ReplicatedMergeTree`, with no arguments.
+- What a `CREATE TABLE` in a replicated database does, for `CLICKHOUSE_USER` (the settings are in that user's
+  profile; another user has the server's defaults):
+
+  | In the statement | Result |
+  |---|---|
+  | `ENGINE = ReplicatedMergeTree`, with or without a Keeper path and a replica name | Replicated. From 24.9 the table lives under the server's own path whatever path was written; up to 24.8, under the path written |
+  | `ON CLUSTER <name>` | From 26.1, dropped whatever the name, `'{cluster}'` and `default` included: the database already runs the statement on every replica. Before 26.1 the server takes only the database's own name (`ON CLUSTER railway` for a table in `railway`) and refuses any other (`ON CLUSTER is not allowed for Replicated database`); it has no setting for that |
+  | `ENGINE = MergeTree` | Refused by the official server (`Only tables with a replicated engine ... are allowed in a Replicated database`): the table would hold different rows on each replica, and the official binary has no setting that turns the engine into its replicated form |
+  | `ENGINE = Distributed` | Refused the same way up to 26.10; 26.11 takes it. From 26.3 the database's cluster is declared with `internal_replication`, so an `INSERT` through a `Distributed` table over it (`Distributed(railway, railway, <table>)` for a table in `railway`) writes each row once on every replica. There is one shard: reading and writing the table itself does the same |
+
+- The macro `cluster` is declared from 24.9, for paths like `/clickhouse/tables/{cluster}/{shard}/{table}`:
+  `all_replicas` up to 25.11, the name of `CLICKHOUSE_DB` from 25.12 (not declared there without that variable).
+  Its value changes with the release, so it is not declared up to 24.8, where a path is stored as written.
 - A database created later with plain `CREATE DATABASE` is not replicated: it lives on the replica it was created
   on. Create it as `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other
   replicas pick it up within seconds.
