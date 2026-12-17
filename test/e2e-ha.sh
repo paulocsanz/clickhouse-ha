@@ -412,7 +412,8 @@ query "$S2" "CREATE TABLE app.created_on_s2 (x UInt8) ENGINE = ReplicatedMergeTr
 check "a table created on one replica appears on the other" eventually 30 \
 	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"EXISTS TABLE app.created_on_s2\")\" = 1 ]"
 query "$S1" "CREATE DATABASE later ENGINE = Replicated('/clickhouse/databases/later', '{shard}', '{replica}')"
-check "a database created on one replica appears on the other" eventually 45 \
+# A replica that is up must have held it for 40 s before another, which never had it, creates it.
+check "a database created on one replica appears on the other" eventually 90 \
 	bash -c "[ \"\$(docker exec $S2 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'later'\")\" = Replicated ]"
 
 echo "== SQL written for a cluster made by hand"
@@ -744,7 +745,11 @@ query "$S1" "CREATE TABLE stays_dropped.t (id UInt64) ENGINE = ReplicatedMergeTr
 check "the third replica has the table" eventually 30 bash -c "[ \"\$(docker exec $S3 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"EXISTS TABLE stays_dropped.t\")\" = 1 ]"
 # One pass of the reconciler, so that each replica has recorded the database as one it has.
 sleep 20
+# And one made moments before the replica stops, dropped right after: too short-lived for any
+# replica to have recorded it, and Keeper lists it for the stopped one alone.
+create_later "$S1" brief >/dev/null
 docker stop -t 60 "$S3" >/dev/null
+drop_later "$S2" brief >/dev/null
 create_later "$S2" made_meanwhile >/dev/null
 is "a database made with a replica stopped is on the others" "$(engines_of made_meanwhile "$S1" "$S2")" "Replicated,Replicated"
 drop_later "$S2" stays_dropped >/dev/null
@@ -752,19 +757,22 @@ is "a database dropped with a replica stopped is gone from the others" "$(engine
 # Longer than a pass of the reconciler (15 s), which creates what Keeper lists and a replica lacks.
 sleep 25
 is "and is not created again while Keeper still lists it for the stopped replica" "$(engines_of stays_dropped "$S1" "$S2")" "-,-"
+is "nor is the one that lived a few seconds" "$(engines_of brief "$S1" "$S2")" "-,-"
 for replica in "$S1" "$S2"; do
 	is "$replica says so in its log, once" "$(docker logs "$replica" 2>&1 | grep 'not created here again' | grep -c stays_dropped)" "1"
 done
 docker start "$S3" >/dev/null
 check "the stopped replica is back" wait_healthy "$S3"
-check "it gets the database made while it was stopped" eventually 45 bash -c "[ \"\$(docker exec $S3 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'made_meanwhile'\")\" = Replicated ]"
+check "it gets the database made while it was stopped" eventually 90 bash -c "[ \"\$(docker exec $S3 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'made_meanwhile'\")\" = Replicated ]"
 check "and drops the one dropped while it was stopped" eventually 60 gone_from stays_dropped "$S3"
 sleep 25
 is "which stays dropped on every replica" "$(engines_of stays_dropped "$S1" "$S2" "$S3")" "-,-,-"
+is "and so does the one that lived a few seconds" "$(engines_of brief "$S1" "$S2" "$S3")" "-,-,-"
 drop_later "$S3" made_meanwhile >/dev/null
 
 # Made and dropped in a row, each statement on another replica: a replica that has dropped a
-# database while the next one has not yet must not create it again.
+# database while the next one has not yet must not create it again, and none has it in its
+# record, which a database enters a pass after it was made.
 for round in 1 2 3 4 5 6; do
 	create_later "$S1" "quick_$round" >/dev/null
 	drop_later "$S2" "quick_$round" >/dev/null

@@ -185,7 +185,7 @@ What turning replication on does to a server that has data, with no query from y
   Its value changes with the release, so it is not declared up to 24.8, where a path is stored as written.
 - A database created later with plain `CREATE DATABASE` is not replicated: it lives on the replica it was created
   on. Create it as `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other
-  replicas pick it up within seconds.
+  replicas pick it up within a minute.
 - `CREATE`, `ALTER` and `DROP` do not wait for a replica that is down. Upstream answers such a query once every
   replica registered for the database has applied it: with one down, or deleted, that is three minutes and
   `TIMEOUT_EXCEEDED`, for a change that was made all the same. From 24.1 the wrapper sets, in the `default`
@@ -198,9 +198,13 @@ What turning replication on does to a server that has data, with no query from y
   `ON CLUSTER <CLICKHOUSE_DB>` it drops every replica's. Either way the database stays dropped. Keeper lists a
   database for as long as one replica has it, a stopped one included, and a replica creates what Keeper lists
   and it lacks: that is how it joins. So each replica keeps a record on the volume (`railway-databases-held`) of
-  the databases it has, and does not create again one it had; its log says so once. A stopped replica drops its
-  copy when it is back. A replica that starts on an empty volume has no record and creates every database Keeper
-  lists. `CLICKHOUSE_DB` itself is always created again: a replica is not ready without it.
+  the databases it has, and does not create again one it had; its log says so once. One it has no record of,
+  because it was made on another replica or lived for seconds, it creates once a replica that is up has held it
+  for 40 seconds without a break: a `DROP` on its way through the cluster is over by then, a replica that has
+  just stopped or died no longer counts as up (its Keeper session can outlive it by 30 seconds), and a database
+  only a stopped replica holds is not created. A stopped replica drops its copy when it is back. A replica that
+  starts on an empty volume has no record and creates every database Keeper lists at once.
+  `CLICKHOUSE_DB` itself is always created again: a replica is not ready without it.
 
 Turning replication off (removing `CLICKHOUSE_REPLICATION_ENABLED`, which is what reverting the cluster to a
 standalone service does) is the same thing backwards, at the next start:
