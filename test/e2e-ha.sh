@@ -994,8 +994,16 @@ if converts_in_place "$S1"; then
 	query "$S1" "CREATE DATABASE made_later"
 	query "$S1" "CREATE TABLE made_later.t (id UInt64) ENGINE = MergeTree ORDER BY id"
 	query "$S1" "INSERT INTO made_later.t SELECT number FROM numbers(1000)"
-	query "$S1" "CREATE TABLE made_later.notes (x UInt8) ENGINE = Log"
-	query "$S1" "INSERT INTO made_later.notes VALUES (1)"
+	if replicates_plain_engines; then
+		# Railway's server made the database replicated in the statement itself: there is
+		# nothing left to convert, and a table that cannot replicate is refused as in CLICKHOUSE_DB.
+		refuses "$S1" "CREATE TABLE made_later.notes (x UInt8) ENGINE = Log" 'Only tables with a Replicated engine' &&
+			pass "Railway's server refuses a table that cannot replicate in a database made later" ||
+			fail "Railway's server refuses a table that cannot replicate in a database made later"
+	else
+		query "$S1" "CREATE TABLE made_later.notes (x UInt8) ENGINE = Log"
+		query "$S1" "INSERT INTO made_later.notes VALUES (1)"
+	fi
 	query "$S2" "CREATE DATABASE made_on_other"
 	query "$S2" "CREATE TABLE made_on_other.t (id UInt64) ENGINE = ReplacingMergeTree ORDER BY id"
 	query "$S2" "INSERT INTO made_on_other.t SELECT number FROM numbers(10)"
@@ -1011,7 +1019,8 @@ if converts_in_place "$S1"; then
 		"$(for s in "$S1" "$S2"; do docker exec "$s" sh -c 'cat /var/lib/clickhouse/railway-in-place-pending /var/lib/clickhouse/railway-conversions-pending 2>/dev/null | wc -l'; done | tr -d ' ' | paste -sd, -)" "0,0"
 	[ "$(($(started_at "$S1") - S1_STARTED))" -le 2 ] &&
 		pass "the server was not restarted for it" || fail "the server was not restarted for it"
-	check "the log names the table that cannot replicate" eventually 30 logs_name_local_table notes "$S1"
+	replicates_plain_engines ||
+		check "the log names the table that cannot replicate" eventually 30 logs_name_local_table notes "$S1"
 	is "both replicas are healthy" "$(for s in "$S1" "$S2"; do http_status "$s" http://127.0.0.1:8080/health; done | paste -sd, -)" "200,200"
 else
 	check "before 25.8 one with no table yet, made on the first replica, is replicated" eventually 60 database_is "$S2" made_empty Replicated
