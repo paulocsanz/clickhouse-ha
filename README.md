@@ -194,6 +194,17 @@ What turning replication on does to a server that has data, with no query from y
   was killed counts as up until its Keeper session ends, some seconds later. Before 24.1 the server has no such
   mode; there the query waits 30 seconds (`distributed_ddl_task_timeout`) and answers with an empty status for
   the replica that did not report (`null_status_on_timeout`).
+- A replica that comes back with an empty volume (wiped, or replaced by a new one) joins again by itself, the
+  first replica included. Keeper still lists its databases and tables under its name, for the volume it lost, and
+  upstream refuses to join over them (`REPLICA_ALREADY_EXISTS`), for good. The name is the service id, so those
+  registrations can only be its own: once the container that held them has left Keeper, the wrapper drops them
+  and the replica fetches everything from the others (34 seconds for a small database, on 26.8 and 23.3). The log
+  says so for each database. A table made with a Keeper path of its own is found from its definition; one whose
+  path has a macro the server does not declare is not, and holds the replica back.
+- A replica whose service was deleted stays listed in Keeper: nothing there tells a deleted service from a stopped
+  one. No query waits for it (above), but one sent to the database's cluster fails on it without
+  `skip_unavailable_shards`. To remove it, on any replica, with the deleted service's id:
+  `SYSTEM DROP REPLICA '<service id>'`, then `SYSTEM DROP DATABASE REPLICA '1|<service id>'`.
 
 Turning replication off (removing `CLICKHOUSE_REPLICATION_ENABLED`, which is what reverting the cluster to a
 standalone service does) is the same thing backwards, at the next start:
