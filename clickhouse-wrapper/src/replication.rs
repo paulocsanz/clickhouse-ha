@@ -47,6 +47,7 @@
 use crate::client::Client;
 use crate::config::ReplicationConfig;
 use crate::conversion::{self, CONVERT_FLAG};
+use crate::in_place;
 use crate::registration;
 use crate::server_config::KEEPER_DATABASES;
 use anyhow::{bail, Context, Result};
@@ -56,7 +57,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const SYSTEM_DATABASES: &[&str] = &["system", "information_schema", "INFORMATION_SCHEMA"];
 
@@ -165,7 +166,7 @@ pub fn table_uuid(metadata: &str) -> Option<&str> {
 }
 
 /// The engine named on the `ENGINE = ` line of a metadata file.
-fn engine(metadata: &str) -> Option<&str> {
+pub(crate) fn engine(metadata: &str) -> Option<&str> {
     let line = metadata.lines().find(|l| l.starts_with("ENGINE = "))?;
     let name = line.trim_start_matches("ENGINE = ");
     Some(name.split(['(', ' ']).next().unwrap_or(name).trim())
@@ -280,7 +281,7 @@ pub fn plain_engine(metadata: &str) -> Result<Option<String>> {
 }
 
 /// Replace a metadata file through a temporary one beside it.
-fn replace_file(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn replace_file(path: &Path, content: &str) -> Result<()> {
     let tmp = path.with_extension("sql.railway-tmp");
     std::fs::write(&tmp, content).with_context(|| format!("failed to write {}", tmp.display()))?;
     crate::tls::hand_to_server_user(&tmp, &[])?;
@@ -472,23 +473,35 @@ pub enum Action {
     /// Create the database here, replicated (after dropping the empty
     /// non-replicated one of the same name, if any).
     Create { database: String, drop_first: bool },
+    /// Make the database of this node, which no other has, a replicated one
+    /// where it stands (in_place.rs).
+    ConvertInPlace(String),
 }
 
 /// What one pass does, from what this node has and what Keeper knows.
+///
+/// `made_here` is `None` on a server that cannot convert a database while it
+/// runs, else the databases this node is converting (in_place.rs).
 pub fn plan(
     local: &[LocalDatabase],
     in_keeper: &BTreeSet<String>,
     wanted: Option<&str>,
     join_only: bool,
+    made_here: Option<&BTreeSet<String>>,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     let find = |name: &str| local.iter().find(|d| d.name == name);
+    // The two databases every node is born with: on a replica that only
+    // joins they are the first replica's to bring, and on the first one they
+    // are empty when it has anything to do about them here.
+    let born_with = |name: &str| name == "default" || Some(name) == wanted;
+    let converts_in_place = |name: &str| made_here.is_some() && !born_with(name);
 
-    if !join_only {
-        for database in local {
-            if database.engine == "Replicated" && !in_keeper.contains(&database.name) {
-                actions.push(Action::Register(database.name.clone()));
-            }
+    for database in local {
+        // A replica that only joins registers what it converted itself.
+        let registers = !join_only || made_here.is_some_and(|made| made.contains(&database.name));
+        if registers && database.engine == "Replicated" && !in_keeper.contains(&database.name) {
+            actions.push(Action::Register(database.name.clone()));
         }
     }
 
@@ -501,6 +514,10 @@ pub fn plan(
             local
                 .iter()
                 .filter(|d| d.engine != "Replicated" && d.tables == 0)
+                // Converted where it stands instead, when the server can:
+                // nothing is dropped, so a table created this instant is
+                // not dropped with it.
+                .filter(|d| !(d.engine == "Atomic" && converts_in_place(&d.name)))
                 .map(|d| d.name.clone()),
         );
     }
@@ -517,6 +534,17 @@ pub fn plan(
             // Tables in a non-replicated database of the same name: converted
             // by `convert_offline` on the next start, not while it is in use.
             Some(_) => {}
+        }
+    }
+
+    // A database made on this node after the cluster existed, on any replica.
+    for database in local {
+        if database.engine == "Atomic"
+            && converts_in_place(&database.name)
+            && is_plain_name(&database.name)
+            && !in_keeper.contains(&database.name)
+        {
+            actions.push(Action::ConvertInPlace(database.name.clone()));
         }
     }
     actions
@@ -766,6 +794,16 @@ pub struct ByHand {
     pub moves_access: bool,
 }
 
+/// What the reconciler needs on a server that registers a database itself:
+/// there it also converts, while the server runs, a database made after the
+/// cluster existed (in_place.rs).
+pub struct InPlace {
+    pub data_dir: PathBuf,
+    /// True while a table conversion of this start is unfinished
+    /// (conversion.rs): its record is not shared.
+    pub converting: Arc<AtomicBool>,
+}
+
 /// One table definition as Keeper lists it for a database.
 #[derive(serde::Deserialize)]
 struct Listed {
@@ -778,6 +816,15 @@ pub struct Reconciler {
     client: Client,
     state: Arc<ReplicationState>,
     by_hand: Option<ByHand>,
+    in_place: Option<InPlace>,
+    /// What each database that awaits a conversion in place looked like at
+    /// the last pass: it is converted once a pass finds it unchanged.
+    last_seen: Mutex<BTreeMap<String, String>>,
+    /// The last thing said about each such database, to say it once.
+    said: Mutex<BTreeMap<String, String>>,
+    /// When a conversion in place last failed, for each database: it takes
+    /// the database away for a moment, so it is not tried at every pass.
+    failed: Mutex<BTreeMap<String, std::time::Instant>>,
     data_dir: PathBuf,
     /// The dropped databases the log has already named.
     named_as_dropped: Mutex<BTreeSet<String>>,
@@ -788,13 +835,18 @@ pub struct Reconciler {
     named_as_unheld: Mutex<BTreeSet<String>>,
 }
 
+/// How long a database whose conversion in place failed is left alone.
+const RETRY_IN_PLACE_AFTER: Duration = Duration::from_secs(600);
+
 impl Reconciler {
-    /// `by_hand` is `None` when the server registers a database itself.
+    /// `by_hand` is `None` when the server registers a database itself, and
+    /// `in_place` when it does not.
     pub fn new(
         config: ReplicationConfig,
         http_port: u16,
         state: Arc<ReplicationState>,
         by_hand: Option<ByHand>,
+        in_place: Option<InPlace>,
         data_dir: PathBuf,
     ) -> Self {
         Self {
@@ -802,6 +854,10 @@ impl Reconciler {
             config,
             state,
             by_hand,
+            in_place,
+            last_seen: Mutex::default(),
+            said: Mutex::default(),
+            failed: Mutex::default(),
             data_dir,
             named_as_dropped: Mutex::new(BTreeSet::new()),
             lacking: Mutex::new(Held::new()),
@@ -1098,7 +1154,203 @@ impl Reconciler {
                 ))
                 .await?;
             }
+            Action::ConvertInPlace(database) => self.convert_in_place(database).await?,
         }
+        Ok(())
+    }
+
+    /// Say something about a database once, not at every pass. `about` keeps
+    /// two subjects of one database apart.
+    fn say_once(&self, about: &str, database: &str, message: String) {
+        let key = format!("{about}/{database}");
+        let mut said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        if said.get(&key) != Some(&message) {
+            warn!(database, "{message}");
+            said.insert(key, message);
+        }
+    }
+
+    /// Name, once, the tables of the replicated databases that cannot
+    /// replicate. `Log`, `Join` and the like have no replicated form: each
+    /// replica has the table and keeps its own rows, and nothing else says
+    /// so. Views and dictionaries keep no rows and are not named.
+    async fn name_tables_that_stay_local(&self) -> Result<()> {
+        let rows = self
+            .query(
+                "SELECT database, arrayStringConcat(arraySort(groupArray(name)), ', ') FROM system.tables \
+                 WHERE database IN (SELECT name FROM system.databases WHERE engine = 'Replicated') \
+                 AND engine NOT LIKE 'Replicated%' AND engine != 'MaterializedView' AND notEmpty(data_paths) \
+                 GROUP BY database ORDER BY database FORMAT TSVRaw",
+            )
+            .await?;
+        for row in rows.lines() {
+            let Some((database, tables)) = row.split_once('\t') else {
+                continue;
+            };
+            self.say_once(
+                "local",
+                database,
+                format!(
+                    "these tables have no replicated engine ({tables}): each replica keeps its own rows, \
+                     a write on one does not reach the others"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether nothing was created, written or merged in the database since
+    /// the pass before, and it is small enough to convert while clients use
+    /// the server. A script that creates a database goes on to create its
+    /// tables and fill them: the conversion waits for it to be done.
+    async fn is_quiet(&self, database: &str) -> Result<bool> {
+        let seen = self
+            .query(&format!(
+                "SELECT \
+                 (SELECT count() FROM system.tables WHERE database = '{database}'), \
+                 (SELECT toUnixTimestamp(max(metadata_modification_time)) FROM system.tables WHERE database = '{database}'), \
+                 (SELECT count() FROM system.parts WHERE database = '{database}'), \
+                 (SELECT toUnixTimestamp(max(modification_time)) FROM system.parts WHERE database = '{database}'), \
+                 (SELECT count() FROM system.merges WHERE database = '{database}'), \
+                 (SELECT count() FROM system.mutations WHERE database = '{database}' AND NOT is_done) \
+                 FORMAT TSVRaw"
+            ))
+            .await?
+            .trim_end()
+            .to_string();
+        let unchanged = {
+            let mut last_seen = self.last_seen.lock().unwrap_or_else(|e| e.into_inner());
+            last_seen.insert(database.to_string(), seen.clone()).as_deref() == Some(seen.as_str())
+        };
+        let fields: Vec<u64> = seen.split('\t').map(|f| f.parse().unwrap_or(u64::MAX)).collect();
+        let &[_, _, parts, _, merges, mutations] = fields.as_slice() else {
+            bail!("unexpected answer about {database}: {seen}");
+        };
+        if parts > in_place::MOST_PARTS {
+            self.say_once(
+                "convert",
+                database,
+                format!(
+                    "this database was made after the cluster and is on this replica only; with more than {} parts \
+                     it is not converted while the server runs{}",
+                    in_place::MOST_PARTS,
+                    if self.config.join_only { "" } else { ": the next start converts it" }
+                ),
+            );
+            return Ok(false);
+        }
+        Ok(unchanged && merges == 0 && mutations == 0)
+    }
+
+    /// Detach the database, rewrite its files as a replicated one, attach it
+    /// again. What is left (Keeper, the tables) is `finish_made_here`'s, at
+    /// this pass and at every one after until it is done.
+    async fn convert_in_place(&self, database: &str) -> Result<()> {
+        let Some(in_place) = &self.in_place else {
+            return Ok(());
+        };
+        // One at a time, and never beside the conversions of this start:
+        // both keep their tables in the same record.
+        if in_place.converting.load(Ordering::Relaxed) || !in_place::pending(&in_place.data_dir).is_empty() {
+            return Ok(());
+        }
+        let failed_lately = self
+            .failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(database)
+            .is_some_and(|at| at.elapsed() < RETRY_IN_PLACE_AFTER);
+        if failed_lately || !self.is_quiet(database).await? {
+            return Ok(());
+        }
+        info!(database, "this database was made after the cluster and is on this replica only: converting it in place");
+        in_place::mark(&in_place.data_dir, database)?;
+        if let Err(e) = self.query(&format!("DETACH DATABASE `{database}`")).await {
+            in_place::clear(&in_place.data_dir, database)?;
+            return Err(e.context(format!("cannot detach {database}")));
+        }
+        let mut undo = Vec::new();
+        let attached = match in_place::rewrite(&in_place.data_dir, database, &mut undo) {
+            Ok(tables) => self
+                .query(&format!("ATTACH DATABASE `{database}`"))
+                .await
+                .map(|_| tables),
+            Err(e) => Err(e),
+        };
+        match attached {
+            Ok(tables) => {
+                info!(database, tables, "the database is attached again, replicated");
+                Ok(())
+            }
+            Err(e) => {
+                self.failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(database.to_string(), std::time::Instant::now());
+                let back = in_place::roll_back(&undo)
+                    .and(self.query(&format!("ATTACH DATABASE `{database}`")).await.map(|_| ()));
+                match back {
+                    Ok(()) => {
+                        in_place::clear(&in_place.data_dir, database)?;
+                        Err(e.context(format!("{database} was not converted, and is attached again as it was")))
+                    }
+                    // The name stays on record: every pass tries to attach it.
+                    Err(back) => Err(e.context(format!(
+                        "{database} was not converted and is still detached ({back:#})"
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// The rest of a conversion in place, from whatever state the database
+    /// is in: a stop anywhere above leaves one of these.
+    async fn finish_made_here(&self, in_place: &InPlace, database: &str) -> Result<()> {
+        let engine = self
+            .query(&format!("SELECT engine FROM system.databases WHERE name = '{database}' FORMAT TSVRaw"))
+            .await?;
+        match engine.trim() {
+            // Detached, and not attached again.
+            "" if in_place::is_declared(&in_place.data_dir, database) => {
+                self.query(&format!("ATTACH DATABASE `{database}`")).await?;
+                return Ok(());
+            }
+            "Replicated" => {}
+            // Dropped meanwhile, or put back as it was.
+            _ => return in_place::clear(&in_place.data_dir, database),
+        }
+
+        let own = format!("1|{}", self.config.replica);
+        let registered = self
+            .query(&format!(
+                "SELECT count() FROM system.zookeeper WHERE path IN ('{KEEPER_DATABASES}/{database}/replicas') \
+                 AND name = {} FORMAT TSVRaw",
+                conversion::literal(&own)
+            ))
+            .await?;
+        if registered.trim() == "0" {
+            info!(database, "registering the database in Keeper");
+            self.query(&format!("SYSTEM RESTORE DATABASE REPLICA `{database}`")).await?;
+        }
+
+        if in_place.converting.load(Ordering::Relaxed) {
+            // After a restart in the middle: this start finishes the tables.
+            return Ok(());
+        }
+        let tables: Vec<conversion::Unfinished> = conversion::read(&in_place.data_dir)
+            .into_iter()
+            .map(|pending| conversion::Unfinished { pending, server_converts: false })
+            .collect();
+        if !tables.is_empty() {
+            let finisher =
+                conversion::Finisher::new(self.client.clone(), &in_place.data_dir, tables, Arc::new(AtomicBool::new(true)));
+            if tokio::time::timeout(Duration::from_secs(120), finisher.run()).await.is_err() {
+                bail!("the tables of {database} are not all registered in Keeper yet");
+            }
+        }
+        in_place::clear(&in_place.data_dir, database)?;
+        info!(database, "the database is replicated: the other replicas create it and fetch its rows");
+
         Ok(())
     }
 
@@ -1146,18 +1398,20 @@ impl Reconciler {
         for database in self.left_out(&local, &in_keeper).await? {
             in_keeper.remove(&database);
         }
+        let made_here = self.in_place.as_ref().map(|in_place| in_place::pending(&in_place.data_dir));
         let actions = plan(
             &local,
             &in_keeper,
             self.config.database.as_deref(),
             self.config.join_only,
+            made_here.as_ref(),
         );
         if let Some(by_hand) = &self.by_hand {
             let unregistered: Vec<&str> = actions
                 .iter()
                 .filter_map(|action| match action {
                     Action::Register(database) => Some(database.as_str()),
-                    Action::Create { .. } => None,
+                    Action::Create { .. } | Action::ConvertInPlace(_) => None,
                 })
                 .collect();
             if !unregistered.is_empty() {
@@ -1176,7 +1430,24 @@ impl Reconciler {
                     self.forget_lost_volume(database).await?;
                 }
             }
-            self.apply(action).await?;
+            match action {
+                // A database that cannot be converted now does not hold back
+                // the rest of the pass: the other databases, and what
+                // `/health` reads.
+                Action::ConvertInPlace(database) => {
+                    if let Err(e) = self.apply(action).await {
+                        self.say_once("convert", database, format!("{e:#}"));
+                    }
+                }
+                _ => self.apply(action).await?,
+            }
+        }
+        if let Some(in_place) = &self.in_place {
+            for database in in_place::pending(&in_place.data_dir) {
+                if let Err(e) = self.finish_made_here(in_place, &database).await {
+                    self.say_once("convert", &database, format!("{e:#}"));
+                }
+            }
         }
 
         let local = if actions.is_empty() { local } else { self.local_databases().await? };
@@ -1185,6 +1456,12 @@ impl Reconciler {
             None => true,
         };
         self.state.joined.store(joined, Ordering::Relaxed);
+        if joined {
+            // What `/health` reads does not wait on a remark.
+            if let Err(e) = self.name_tables_that_stay_local().await {
+                debug!(error = %format!("{e:#}"), "could not list the tables that do not replicate");
+            }
+        }
         if joined && !self.state.has_tables.load(Ordering::Relaxed) {
             let listed = self.tables_in_keeper(&in_keeper).await?;
             let local = self.local_databases().await?;
@@ -1224,7 +1501,12 @@ impl Reconciler {
                 }
             }
             let ready = self.state.ready().is_ok();
-            tokio::time::sleep(Duration::from_secs(if ready { 15 } else { 2 })).await;
+            // A conversion in place is finished at the next pass: soon.
+            let converting = self
+                .in_place
+                .as_ref()
+                .is_some_and(|in_place| !in_place::pending(&in_place.data_dir).is_empty());
+            tokio::time::sleep(Duration::from_secs(if ready && !converting { 15 } else { 2 })).await;
         }
     }
 }
@@ -1562,7 +1844,7 @@ mod tests {
     fn the_registering_node_registers_and_creates() {
         let local = [db("app", "Replicated", 3), db("default", "Atomic", 0)];
         assert_eq!(
-            plan(&local, &keeper(&[]), Some("railway"), false),
+            plan(&local, &keeper(&[]), Some("railway"), false, None),
             vec![
                 Action::Register("app".into()),
                 Action::Create { database: "default".into(), drop_first: true },
@@ -1574,9 +1856,9 @@ mod tests {
     #[test]
     fn a_join_only_replica_waits_for_keeper() {
         let local = [db("default", "Atomic", 0)];
-        assert!(plan(&local, &keeper(&[]), Some("railway"), true).is_empty());
+        assert!(plan(&local, &keeper(&[]), Some("railway"), true, None).is_empty());
         assert_eq!(
-            plan(&local, &keeper(&["default", "railway"]), Some("railway"), true),
+            plan(&local, &keeper(&["default", "railway"]), Some("railway"), true, None),
             vec![
                 Action::Create { database: "default".into(), drop_first: true },
                 Action::Create { database: "railway".into(), drop_first: false },
@@ -1588,8 +1870,69 @@ mod tests {
     fn nothing_is_done_once_every_database_is_replicated_here() {
         let local = [db("default", "Replicated", 0), db("railway", "Replicated", 4)];
         let known = keeper(&["default", "railway"]);
-        assert!(plan(&local, &known, Some("railway"), false).is_empty());
-        assert!(plan(&local, &known, Some("railway"), true).is_empty());
+        assert!(plan(&local, &known, Some("railway"), false, None).is_empty());
+        assert!(plan(&local, &known, Some("railway"), true, None).is_empty());
+    }
+
+    #[test]
+    fn a_database_made_later_is_converted_where_it_stands_on_any_replica() {
+        let none = BTreeSet::new();
+        let known = keeper(&["default", "railway"]);
+        let local = [
+            db("default", "Replicated", 0),
+            db("railway", "Replicated", 4),
+            db("later", "Atomic", 2),
+            db("empty", "Atomic", 0),
+            db("my-db", "Atomic", 1),
+            db("old", "Ordinary", 1),
+        ];
+        let in_place = vec![Action::ConvertInPlace("later".into()), Action::ConvertInPlace("empty".into())];
+        // Nothing is dropped to be created again, the empty one included.
+        assert_eq!(plan(&local, &known, Some("railway"), false, Some(&none)), in_place);
+        assert_eq!(plan(&local, &known, Some("railway"), true, Some(&none)), in_place);
+        // A server that cannot: the first replica drops and creates the
+        // empty one, as before, and the rest waits for a start.
+        assert_eq!(
+            plan(&local, &known, Some("railway"), false, None),
+            vec![Action::Create { database: "empty".into(), drop_first: true }]
+        );
+        assert!(plan(&local, &known, Some("railway"), true, None).is_empty());
+    }
+
+    #[test]
+    fn the_databases_a_node_is_born_with_are_never_converted_in_place() {
+        let none = BTreeSet::new();
+        let local = [db("default", "Atomic", 0), db("railway", "Atomic", 0)];
+        // The first replica creates them, as before.
+        assert_eq!(
+            plan(&local, &keeper(&[]), Some("railway"), false, Some(&none)),
+            vec![
+                Action::Create { database: "default".into(), drop_first: true },
+                Action::Create { database: "railway".into(), drop_first: true },
+            ]
+        );
+        // A replica that only joins waits for the first to bring them.
+        assert!(plan(&local, &keeper(&[]), Some("railway"), true, Some(&none)).is_empty());
+    }
+
+    #[test]
+    fn a_database_another_replica_holds_is_not_converted_here() {
+        let none = BTreeSet::new();
+        let local = [db("later", "Atomic", 2)];
+        assert!(plan(&local, &keeper(&["later"]), None, false, Some(&none)).is_empty());
+        assert!(plan(&local, &keeper(&["later"]), None, true, Some(&none)).is_empty());
+    }
+
+    #[test]
+    fn a_joining_replica_registers_only_what_it_converted_itself() {
+        let local = [db("later", "Replicated", 2), db("other", "Replicated", 1)];
+        let made: BTreeSet<String> = ["later".to_string()].into();
+        assert_eq!(
+            plan(&local, &keeper(&[]), None, true, Some(&made)),
+            vec![Action::Register("later".into())]
+        );
+        assert!(plan(&local, &keeper(&[]), None, true, Some(&BTreeSet::new())).is_empty());
+        assert!(plan(&local, &keeper(&[]), None, true, None).is_empty());
     }
 
     fn ids(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -1735,7 +2078,7 @@ mod tests {
     #[test]
     fn a_database_with_tables_is_never_dropped() {
         let local = [db("legacy", "Atomic", 2)];
-        assert!(plan(&local, &keeper(&["legacy"]), None, false).is_empty());
-        assert!(plan(&local, &keeper(&["legacy"]), None, true).is_empty());
+        assert!(plan(&local, &keeper(&["legacy"]), None, false, None).is_empty());
+        assert!(plan(&local, &keeper(&["legacy"]), None, true, None).is_empty());
     }
 }

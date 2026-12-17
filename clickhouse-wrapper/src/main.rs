@@ -29,6 +29,7 @@ mod conversion;
 mod edge;
 mod health_server;
 mod host_name;
+mod in_place;
 mod keeper;
 mod log_retention;
 mod logs;
@@ -42,7 +43,7 @@ use anyhow::Result;
 use common::init_logging;
 use config::{Config, Mode};
 use health_server::{AppState, Member};
-use replication::{ByHand, Reconciler, ReplicationState};
+use replication::{ByHand, InPlace, Reconciler, ReplicationState};
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -206,11 +207,16 @@ async fn run_server(args: &[String]) -> Result<()> {
             restart: restart.clone(),
             moves_access: !access::moved_by_statement(release),
         });
+        let in_place = registers_itself.then(|| InPlace {
+            data_dir: config.data_dir.clone(),
+            converting: converting.clone(),
+        });
         let reconciler = Reconciler::new(
             replication.clone(),
             config.http_port,
             replication_state.clone(),
             by_hand,
+            in_place,
             config.data_dir.clone(),
         );
         tokio::spawn(reconciler.run_forever());
