@@ -264,6 +264,10 @@ plain_engine_is_made_replicated() { # plain_engine_is_made_replicated <container
 	[ "$(engine_of "$1" app "$2")" = "Replicated${3%%(*}" ]
 }
 
+database_engine() { # database_engine <container> <database>: its engine there, - where the database is not
+	query "$1" "SELECT if(count() = 0, '-', any(engine)) FROM system.databases WHERE name = '$2'" 2>&1 | head -1
+}
+
 refuses() { # refuses <container> <sql> <text>: the server answers the statement with an error that carries the text
 	local answer
 	answer=$(query "$1" "$2" 2>&1) && return 1
@@ -465,6 +469,38 @@ if replicates_plain_engines; then
 		"$(query "$S1" "SELECT engine FROM system.tables WHERE database = 'app' AND name = concat('.inner_id.', toString((SELECT uuid FROM system.tables WHERE database = 'app' AND name = 'plain_view')))")" "ReplicatedSummingMergeTree"
 	if [ "$(query "$S1" "SELECT count() FROM system.settings WHERE name = 'cloud_mode_engine'")" = 1 ]; then
 		check "with cloud_mode_engine = 0 the official refusal is back" eventually 30 plain_engine_is_refused_when_off "$S1"
+	fi
+	# The same server makes a database replicated on every replica, in the statement itself, and
+	# drops it on every replica. Each is asked once, right away: the next statement may reach the
+	# other replica.
+	query "$S2" "CREATE DATABASE made_plain" >/dev/null
+	is "a plain CREATE DATABASE is replicated on both replicas when the statement returns" \
+		"$(database_engine "$S1" made_plain),$(database_engine "$S2" made_plain)" "Replicated,Replicated"
+	is "under the path the wrapper keeps databases at" \
+		"$(query "$S1" "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/databases' AND name = 'made_plain'")" "1"
+	query "$S1" "CREATE TABLE made_plain.t (id UInt64) ENGINE = MergeTree ORDER BY id" >/dev/null
+	query "$S1" "INSERT INTO made_plain.t VALUES (1), (2)"
+	check "a table made in it on the other replica has its rows on both" eventually 30 count_is "$S2" made_plain.t 2
+	check "a second CREATE DATABASE fails as it always did" refuses "$S1" "CREATE DATABASE made_plain" 'already exists'
+	check "and IF NOT EXISTS passes" query "$S2" "CREATE DATABASE IF NOT EXISTS made_plain"
+	query "$S1" "CREATE DATABASE made_atomic ENGINE = Atomic" >/dev/null
+	is "ENGINE = Atomic is replicated the same way" \
+		"$(database_engine "$S1" made_atomic),$(database_engine "$S2" made_atomic)" "Replicated,Replicated"
+	query "$S1" "DROP DATABASE made_plain" >/dev/null
+	query "$S2" "DROP DATABASE made_atomic SYNC" >/dev/null
+	is "DROP DATABASE drops it on both replicas when the statement returns" \
+		"$(database_engine "$S1" made_plain),$(database_engine "$S2" made_plain),$(database_engine "$S1" made_atomic),$(database_engine "$S2" made_atomic)" "-,-,-,-"
+	is "and Keeper no longer lists it" \
+		"$(query "$S1" "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/databases' AND name IN ('made_plain', 'made_atomic')")" "0"
+	if [ "$(query "$S1" "SELECT count() FROM system.settings WHERE name = 'cloud_mode_engine'")" = 1 ]; then
+		# On the second replica: the first one registers databases, and its wrapper makes an
+		# empty database of another engine replicated within a pass, whatever made it.
+		docker exec "$S2" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user "$ADMIN" --password "$PASSWORD" \
+			--cloud_mode_engine 0 --query "CREATE DATABASE on_one_replica ENGINE = Atomic" >/dev/null 2>&1
+		is "with cloud_mode_engine = 0 a database is made as the official server makes it" \
+			"$(database_engine "$S2" on_one_replica),$(database_engine "$S1" on_one_replica)" "Atomic,-"
+		docker exec "$S2" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user "$ADMIN" --password "$PASSWORD" \
+			--cloud_mode_engine 0 --query "DROP DATABASE on_one_replica" >/dev/null 2>&1
 	fi
 else
 	check "an explicit MergeTree is still refused" eventually 30 explicit_mergetree_is_refused "$S1"
