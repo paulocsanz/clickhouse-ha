@@ -27,7 +27,8 @@
 //!   does this: an empty replica that boots first must not claim a database
 //!   the root is about to register with its tables.
 //! - A database Keeper knows and this node lacks is created here; its tables
-//!   and their rows follow from the other replicas.
+//!   and their rows follow from the other replicas. Not one this node had
+//!   and dropped (`dropped_here`).
 //!
 //! The server does not resume a table conversion it is stopped in the middle
 //! of; `conversion.rs` records the tables flagged here and finishes them.
@@ -48,10 +49,10 @@ use crate::conversion::{self, CONVERT_FLAG};
 use crate::registration;
 use crate::server_config::KEEPER_DATABASES;
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
@@ -437,6 +438,60 @@ pub fn plan(
     actions
 }
 
+/// The record, on the volume, of the replicated databases this replica has
+/// had: a line each, the name and the id Keeper gave the database's node when
+/// it was made there (`czxid`).
+const HELD_FILE: &str = "railway-databases-held";
+
+fn read_held(path: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(name, id)| (name.to_string(), id.to_string()))
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// The databases Keeper knows that were dropped on this replica; `held` is
+/// brought up to date with what the replica has now.
+///
+/// A database Keeper knows and this replica lacks is created here (`plan`):
+/// that is how a replica joins. It is also what a database looks like after
+/// `DROP DATABASE` ran here while another replica still has it, because that
+/// one is stopped or runs the same statement a moment later. Created again,
+/// the database would be back on every replica within a pass, with its
+/// tables. So a replica records the databases it has, and does not create
+/// again one it had: the same name under the same id in Keeper. A database
+/// dropped everywhere and made again has a new id, and is created.
+///
+/// `in_keeper` gives each database's id. The configured database (`wanted`)
+/// is never left out: a replica is not ready without it.
+pub fn dropped_here(
+    local: &[LocalDatabase],
+    in_keeper: &BTreeMap<String, String>,
+    held: &mut BTreeMap<String, String>,
+    wanted: Option<&str>,
+) -> BTreeSet<String> {
+    let mut dropped = BTreeSet::new();
+    for (name, id) in in_keeper {
+        match local.iter().find(|d| &d.name == name) {
+            Some(database) if database.engine == "Replicated" => {
+                held.insert(name.clone(), id.clone());
+            }
+            Some(_) => {}
+            None if held.get(name) == Some(id) && wanted != Some(name.as_str()) => {
+                dropped.insert(name.clone());
+            }
+            None => {}
+        }
+    }
+    held.retain(|name, _| in_keeper.contains_key(name));
+    dropped
+}
+
 /// Whether this node has as many tables in every database Keeper knows as
 /// Keeper lists for it. A replica that starts empty gets a database first and
 /// its tables a moment later: in between, a query for any of them fails with
@@ -581,6 +636,9 @@ pub struct Reconciler {
     client: Client,
     state: Arc<ReplicationState>,
     by_hand: Option<ByHand>,
+    data_dir: PathBuf,
+    /// The dropped databases the log has already named.
+    named_as_dropped: Mutex<BTreeSet<String>>,
 }
 
 impl Reconciler {
@@ -590,12 +648,15 @@ impl Reconciler {
         http_port: u16,
         state: Arc<ReplicationState>,
         by_hand: Option<ByHand>,
+        data_dir: PathBuf,
     ) -> Self {
         Self {
             client: Client::new(http_port, &config.user, &config.password),
             config,
             state,
             by_hand,
+            data_dir,
+            named_as_dropped: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -676,6 +737,42 @@ impl Reconciler {
             }
         }
         Ok(registered)
+    }
+
+    /// The databases of `in_keeper` that were dropped on this replica
+    /// (`dropped_here`). Keeps the record on the volume.
+    async fn dropped(&self, local: &[LocalDatabase], in_keeper: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let mut ids = BTreeMap::new();
+        if !in_keeper.is_empty() {
+            let body = self
+                .query(&format!(
+                    "SELECT name, czxid FROM system.zookeeper WHERE path = '{KEEPER_DATABASES}' FORMAT TSV"
+                ))
+                .await?;
+            ids = body
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .filter(|(name, _)| in_keeper.contains(*name) && is_plain_name(name))
+                .map(|(name, id)| (name.to_string(), id.to_string()))
+                .collect();
+        }
+        let path = self.data_dir.join(HELD_FILE);
+        let before = read_held(&path)?;
+        let mut held = before.clone();
+        let dropped = dropped_here(local, &ids, &mut held, self.config.database.as_deref());
+        if held != before {
+            let lines: String = held.iter().map(|(name, id)| format!("{name}\t{id}\n")).collect();
+            replace_file(&path, &lines)?;
+        }
+        let mut named = self.named_as_dropped.lock().unwrap();
+        for database in dropped.difference(&named.clone()) {
+            info!(
+                database,
+                "dropped on this replica while Keeper still lists it for another: not created here again"
+            );
+        }
+        *named = dropped.clone();
+        Ok(dropped)
     }
 
     /// How many tables Keeper lists for each replicated database it knows.
@@ -765,7 +862,10 @@ impl Reconciler {
             return Ok(());
         }
         let local = self.local_databases().await?;
-        let in_keeper = self.databases_in_keeper().await?;
+        let mut in_keeper = self.databases_in_keeper().await?;
+        for database in self.dropped(&local, &in_keeper).await? {
+            in_keeper.remove(&database);
+        }
         let actions = plan(
             &local,
             &in_keeper,
@@ -1170,6 +1270,50 @@ mod tests {
         let known = keeper(&["default", "railway"]);
         assert!(plan(&local, &known, Some("railway"), false).is_empty());
         assert!(plan(&local, &known, Some("railway"), true).is_empty());
+    }
+
+    fn ids(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(name, id)| (name.to_string(), id.to_string())).collect()
+    }
+
+    #[test]
+    fn a_database_dropped_here_is_not_created_again() {
+        let mut held = BTreeMap::new();
+        let known = ids(&[("app", "7"), ("extra", "9")]);
+        let with_both = [db("app", "Replicated", 2), db("extra", "Replicated", 1)];
+        assert!(dropped_here(&with_both, &known, &mut held, Some("app")).is_empty());
+        assert_eq!(held, known);
+
+        // Dropped here, still registered for a replica that is stopped.
+        let without = [db("app", "Replicated", 2)];
+        assert_eq!(dropped_here(&without, &known, &mut held, Some("app")), keeper(&["extra"]));
+        assert_eq!(held, known);
+
+        // Dropped everywhere and made again on another replica: a new id.
+        let made_again = ids(&[("app", "7"), ("extra", "12")]);
+        assert!(dropped_here(&without, &made_again, &mut held, Some("app")).is_empty());
+    }
+
+    #[test]
+    fn a_replica_that_never_had_a_database_creates_it() {
+        let mut held = BTreeMap::new();
+        let known = ids(&[("app", "7"), ("extra", "9")]);
+        assert!(dropped_here(&[], &known, &mut held, Some("app")).is_empty());
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_configured_database_is_always_created() {
+        let mut held = ids(&[("app", "7")]);
+        assert!(dropped_here(&[], &ids(&[("app", "7")]), &mut held, Some("app")).is_empty());
+        assert_eq!(dropped_here(&[], &ids(&[("app", "7")]), &mut held, None), keeper(&["app"]));
+    }
+
+    #[test]
+    fn the_record_forgets_a_database_keeper_no_longer_lists() {
+        let mut held = ids(&[("app", "7"), ("gone", "9")]);
+        dropped_here(&[db("app", "Replicated", 0)], &ids(&[("app", "7")]), &mut held, Some("app"));
+        assert_eq!(held, ids(&[("app", "7")]));
     }
 
     #[test]

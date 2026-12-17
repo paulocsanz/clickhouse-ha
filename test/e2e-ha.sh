@@ -705,6 +705,74 @@ if database_cluster_resolves "$S3"; then
 	is "and so does the database's own cluster" "$(replicas_of "$S3" app)" "id-$S1,id-$S2,id-$S3"
 fi
 
+echo "== a database made later, and dropped"
+# A database that was dropped must stay dropped. The reconciler creates what Keeper lists and a
+# replica lacks, and Keeper lists a database for as long as one replica, stopped or a moment
+# behind, still has it.
+create_later() { # create_later <container> <database>: replicated, on every replica by the statement itself
+	query "$1" "CREATE DATABASE $2 ON CLUSTER app ENGINE = Replicated('/clickhouse/databases/$2', '{shard}', '{replica}')"
+}
+drop_later() { # drop_later <container> <database>: on every replica
+	# SYNC: without it the server keeps a dropped table's files for eight minutes, and a
+	# replica made standalone in that time logs an error about each as it starts.
+	query "$1" "DROP DATABASE $2 ON CLUSTER app SYNC"
+}
+engines_of() { # engines_of <database> <container>...: its engine on each, - where it is not
+	local database=$1 container
+	shift
+	for container in "$@"; do
+		query "$container" "SELECT if(count() = 0, '-', any(engine)) FROM system.databases WHERE name = '$database'" 2>&1 | head -1
+	done | paste -sd, -
+}
+gone_from() { # gone_from <database> <container>
+	[ "$(engines_of "$1" "$2")" = "-" ]
+}
+create_later "$S2" made_later >/dev/null
+# Asked once, right away: the next statement may reach any replica.
+is "a database made on one replica is replicated on every one when the statement returns" \
+	"$(engines_of made_later "$S1" "$S2" "$S3")" "Replicated,Replicated,Replicated"
+query "$S3" "CREATE TABLE made_later.t (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id" >/dev/null
+query "$S3" "INSERT INTO made_later.t VALUES (1), (2)"
+check "a table made in it on another replica gets its rows everywhere" eventually 30 count_is "$S1" made_later.t 2
+drop_later "$S1" made_later >/dev/null
+is "dropped on one replica, it is gone from every one when the statement returns" "$(engines_of made_later "$S1" "$S2" "$S3")" "-,-,-"
+is "and Keeper no longer lists it" "$(query "$S1" "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/databases' AND name = 'made_later'")" "0"
+
+# With a replica stopped. Its copy stays registered in Keeper until it is back and drops it too.
+create_later "$S1" stays_dropped >/dev/null
+query "$S1" "CREATE TABLE stays_dropped.t (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id" >/dev/null
+check "the third replica has the table" eventually 30 bash -c "[ \"\$(docker exec $S3 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"EXISTS TABLE stays_dropped.t\")\" = 1 ]"
+# One pass of the reconciler, so that each replica has recorded the database as one it has.
+sleep 20
+docker stop -t 60 "$S3" >/dev/null
+create_later "$S2" made_meanwhile >/dev/null
+is "a database made with a replica stopped is on the others" "$(engines_of made_meanwhile "$S1" "$S2")" "Replicated,Replicated"
+drop_later "$S2" stays_dropped >/dev/null
+is "a database dropped with a replica stopped is gone from the others" "$(engines_of stays_dropped "$S1" "$S2")" "-,-"
+# Longer than a pass of the reconciler (15 s), which creates what Keeper lists and a replica lacks.
+sleep 25
+is "and is not created again while Keeper still lists it for the stopped replica" "$(engines_of stays_dropped "$S1" "$S2")" "-,-"
+for replica in "$S1" "$S2"; do
+	is "$replica says so in its log, once" "$(docker logs "$replica" 2>&1 | grep 'not created here again' | grep -c stays_dropped)" "1"
+done
+docker start "$S3" >/dev/null
+check "the stopped replica is back" wait_healthy "$S3"
+check "it gets the database made while it was stopped" eventually 45 bash -c "[ \"\$(docker exec $S3 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT engine FROM system.databases WHERE name = 'made_meanwhile'\")\" = Replicated ]"
+check "and drops the one dropped while it was stopped" eventually 60 gone_from stays_dropped "$S3"
+sleep 25
+is "which stays dropped on every replica" "$(engines_of stays_dropped "$S1" "$S2" "$S3")" "-,-,-"
+drop_later "$S3" made_meanwhile >/dev/null
+
+# Made and dropped in a row, each statement on another replica: a replica that has dropped a
+# database while the next one has not yet must not create it again.
+for round in 1 2 3 4 5 6; do
+	create_later "$S1" "quick_$round" >/dev/null
+	drop_later "$S2" "quick_$round" >/dev/null
+done
+sleep 25
+is "databases made and dropped in a row are all gone" \
+	"$(for replica in "$S1" "$S2" "$S3"; do query "$replica" "SELECT count() FROM system.databases WHERE name LIKE 'quick\\\\_%'"; done | paste -sd, -)" "0,0,0"
+
 echo "== a replica is deployed again: a new container, under another hostname"
 # What a deploy does on the platform, where the hostname is the container id.
 docker stop -t 60 "$S3" >/dev/null
@@ -777,6 +845,7 @@ is "it takes writes and plain tables" "$(query "$S1" "SELECT count() FROM app.ev
 S1_LOG=$(docker logs "$S1" 2>&1)
 # 24.2 to 24.4 log one error of their own at every start, about cgroups.
 is "its log has no error" "$(grep '"level":"error"' <<<"$S1_LOG" | grep -vc 'cgroup memory observer' || true)" "0"
+grep '"level":"error"' <<<"$S1_LOG" | grep -v 'cgroup memory observer' | cut -c1-600 | sed 's/^/        /' || true
 
 echo "== and on again, with new Keeper nodes"
 docker stop -t 60 "$S1" >/dev/null

@@ -194,6 +194,13 @@ What turning replication on does to a server that has data, with no query from y
   was killed counts as up until its Keeper session ends, some seconds later. Before 24.1 the server has no such
   mode; there the query waits 30 seconds (`distributed_ddl_task_timeout`) and answers with an empty status for
   the replica that did not report (`null_status_on_timeout`).
+- `DROP DATABASE` of a replicated database drops the copy of the replica that got the statement; with
+  `ON CLUSTER <CLICKHOUSE_DB>` it drops every replica's. Either way the database stays dropped. Keeper lists a
+  database for as long as one replica has it, a stopped one included, and a replica creates what Keeper lists
+  and it lacks: that is how it joins. So each replica keeps a record on the volume (`railway-databases-held`) of
+  the databases it has, and does not create again one it had; its log says so once. A stopped replica drops its
+  copy when it is back. A replica that starts on an empty volume has no record and creates every database Keeper
+  lists. `CLICKHOUSE_DB` itself is always created again: a replica is not ready without it.
 
 Turning replication off (removing `CLICKHOUSE_REPLICATION_ENABLED`, which is what reverting the cluster to a
 standalone service does) is the same thing backwards, at the next start:
