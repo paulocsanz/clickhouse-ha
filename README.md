@@ -197,6 +197,11 @@ What turning replication on does to a server that has data, with no query from y
   was killed counts as up until its Keeper session ends, some seconds later. Before 24.1 the server has no such
   mode; there the query waits 30 seconds (`distributed_ddl_task_timeout`) and answers with an empty status for
   the replica that did not report (`null_status_on_timeout`).
+  A query sent `ON CLUSTER` (`CREATE DATABASE`, `CREATE USER`) waits for every host of the cluster. From 24.11 the
+  same mode leaves out the one that is down. From 24.1 to 24.10 it does not, so there the wrapper sets the
+  30 seconds too: such a query answers after 30 seconds with an empty status for the replica that is down, and
+  that one runs it when it is back. A query of a replicated database reaches those 30 seconds only when a
+  replica that is up has not applied the change by then; it gets the same empty status and no error.
 - A dropped database stays dropped, whether one replica dropped its copy or every one did (the table above).
   Keeper lists a database for as long as one replica has it, a stopped one included, and a replica creates what
   Keeper lists and it lacks: that is how it joins. So each replica keeps a record on the volume

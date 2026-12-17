@@ -704,6 +704,17 @@ ddl_took=$((SECONDS - ddl_started))
 [ "$ddl_took" -le 45 ] &&
 	pass "and the query does not wait three minutes for the dead replica (${ddl_took}s)" ||
 	fail "and the query does not wait three minutes for the dead replica (${ddl_took}s, limit 45s)"
+# A query sent ON CLUSTER waits for every host of the cluster. From 24.11 the
+# same mode leaves the dead one out; from 24.1 to 24.10 it does not, and the
+# wrapper bounds the wait there as it does before 24.1.
+on_cluster_started=$SECONDS
+query "$S2" "CREATE DATABASE made_on_cluster ON CLUSTER app ENGINE = Replicated('/clickhouse/databases/made_on_cluster', '{shard}', '{replica}')" >/dev/null 2>&1 &&
+	pass "a query sent ON CLUSTER runs with a replica down" ||
+	fail "a query sent ON CLUSTER runs with a replica down"
+on_cluster_took=$((SECONDS - on_cluster_started))
+[ "$on_cluster_took" -le 45 ] &&
+	pass "and it does not wait three minutes for the dead replica either (${on_cluster_took}s)" ||
+	fail "and it does not wait three minutes for the dead replica either (${on_cluster_took}s, limit 45s)"
 if declares_all_replicas "$S2"; then
 	check "all_replicas leaves the dead replica out" eventually 60 answer "$S2" all_replicas "id-$S2"
 else
@@ -720,6 +731,9 @@ check "and catches up" eventually 30 count_is "$S1" app.events 100012
 check "and gets the table made while it was down" eventually 30 \
 	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query 'EXISTS TABLE app.made_while_down')\" = 1 ]"
 query "$S2" "DROP TABLE app.made_while_down SYNC" >/dev/null 2>&1
+check "and gets the database made ON CLUSTER while it was down" eventually 30 \
+	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query 'EXISTS DATABASE made_on_cluster')\" = 1 ]"
+query "$S2" "DROP DATABASE made_on_cluster ON CLUSTER app SYNC" >/dev/null 2>&1
 one_query_reaches "one query reaches it again" 30 "$S2" "id-$S1,id-$S2"
 is "its CA is the same after the restart" "$(fingerprint "$S1" ca.crt)" "$CA"
 is "the second start converted nothing more" "$(docker logs "$S1" 2>&1 | grep -c 'database declared replicated')" "2"
