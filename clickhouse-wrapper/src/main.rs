@@ -211,8 +211,14 @@ async fn run_server(args: &[String]) -> Result<()> {
             data_dir: config.data_dir.clone(),
             converting: converting.clone(),
         });
-        let reconciler =
-            Reconciler::new(replication.clone(), config.http_port, replication_state.clone(), by_hand, in_place);
+        let reconciler = Reconciler::new(
+            replication.clone(),
+            config.http_port,
+            replication_state.clone(),
+            by_hand,
+            in_place,
+            config.data_dir.clone(),
+        );
         tokio::spawn(reconciler.run_forever());
         let client = client::Client::new(config.http_port, &replication.user, &replication.password);
         tokio::spawn(
