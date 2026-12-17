@@ -380,6 +380,11 @@ fn render_clusters(own_host: &str, between: &BetweenReplicas) -> String {
 /// (`distributed_ddl_output_mode`, the `_only_active` values).
 const FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY: (u32, u32) = (24, 1);
 
+/// The first release where a query sent `ON CLUSTER` waits for the hosts that
+/// are up only, under the same mode. From 24.1 to 24.10 the mode covers a
+/// replicated database's own queries and not `ON CLUSTER`.
+const FIRST_RELEASE_WHOSE_ON_CLUSTER_WAITS_FOR_THE_ACTIVE_ONLY: (u32, u32) = (24, 11);
+
 /// What a DDL query waits for, when it does not wait for the active replicas
 /// only: this long, and then it answers without the replica that is missing.
 const DDL_WAIT_SECONDS: u32 = 30;
@@ -395,6 +400,11 @@ const DDL_WAIT_SECONDS: u32 = 30;
 /// [`DDL_WAIT_SECONDS`] and answers with an empty status for the replica that
 /// did not report.
 ///
+/// From 24.1 to 24.10 a query sent `ON CLUSTER` still waits for every host of
+/// the cluster, three minutes with one down: there the wait is
+/// [`DDL_WAIT_SECONDS`] too, which a replicated database's own query reaches
+/// only when a replica that is up has not applied it by then.
+///
 /// The mode is `null_status_on_timeout_only_active`, not `throw_only_active`:
 /// 24.1 stops waiting with that one too, and then raises the timeout it did
 /// not wait for.
@@ -405,9 +415,14 @@ fn render_ddl_settings(release: Option<(u32, u32)>) -> String {
     let Some(release) = release else {
         return String::new();
     };
-    if release >= FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY {
+    if release >= FIRST_RELEASE_WHOSE_ON_CLUSTER_WAITS_FOR_THE_ACTIVE_ONLY {
         "            <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n"
             .to_string()
+    } else if release >= FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY {
+        format!(
+            "            <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n\
+             \x20           <distributed_ddl_task_timeout>{DDL_WAIT_SECONDS}</distributed_ddl_task_timeout>\n"
+        )
     } else {
         format!(
             "            <distributed_ddl_output_mode>null_status_on_timeout</distributed_ddl_output_mode>\n\
@@ -896,11 +911,19 @@ mod tests {
     fn ddl_does_not_wait_for_a_replica_that_is_down() {
         let active_only = "<profiles>\n        <default>\n            \
              <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n";
-        let xml = render_replication_profile("railway", Some((24, 1)));
+        let xml = render_replication_profile("railway", Some((24, 11)));
         assert!(xml.contains(&format!(
             "{active_only}        </default>\n        <railway_replicated>"
         )));
         assert!(!xml.contains("distributed_ddl_task_timeout"));
+        // From 24.1 to 24.10 the mode leaves `ON CLUSTER` out: a bounded wait too.
+        for release in [(24, 1), (24, 8), (24, 10)] {
+            let xml = render_replication_profile("railway", Some(release));
+            assert!(xml.contains(&format!(
+                "{active_only}            <distributed_ddl_task_timeout>30</distributed_ddl_task_timeout>\n        \
+                 </default>\n        <railway_replicated>"
+            )));
+        }
         // Before 24.1 the server has no such mode: a bounded wait instead.
         let old = render_replication_profile("railway", Some((23, 12)));
         assert!(old.contains(
