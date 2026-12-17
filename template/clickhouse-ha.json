@@ -147,7 +147,7 @@
         "dataNodesAllWritable": true
       },
       "haConversionConfig": {
-        "description": "This will convert your ClickHouse server to a cluster: replicas that each hold all the data, ClickHouse Keeper for coordination and HAProxy in front.",
+        "description": "This will convert your ClickHouse server to a cluster: replicas that each hold all the data, ClickHouse Keeper for coordination and HAProxy in front. The server restarts and converts each MergeTree table to its replicated engine, which takes longer the more parts a table has. Tables of other engines, such as Log or Join, do not replicate: their rows stay on the first replica.",
         "replica": {
           "label": "ClickHouse Replicas",
           "nodeLabel": "ClickHouse",
