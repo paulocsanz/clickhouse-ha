@@ -247,6 +247,27 @@ explicit_mergetree_is_refused() { # explicit_mergetree_is_refused <container>
 		table_is_gone "$1" app.plain
 }
 
+# An image built with Railway's server binary (CLICKHOUSE_ENGINE=railway) says so in a file. That
+# server creates the table the official one refuses, with the Replicated engine of the same name.
+ENGINE=$(docker run --rm --entrypoint cat "$IMAGE" /usr/share/clickhouse-wrapper/engine 2>/dev/null || true)
+replicates_plain_engines() { [ "$ENGINE" = railway ]; }
+
+plain_engine_is_refused_when_off() { # plain_engine_is_refused_when_off <container>: the setting that turns the rewrite off, for one query
+	local answer
+	answer=$(docker exec "$1" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user "$ADMIN" --password "$PASSWORD" \
+		--cloud_mode_engine 0 --query "CREATE TABLE app.plain_off (id UInt64) ENGINE = MergeTree ORDER BY id" 2>&1) && return 1
+	grep -q 'are allowed in a Replicated database' <<<"$answer"
+}
+
+plain_engine_is_made_replicated() { # plain_engine_is_made_replicated <container> <table> <engine with its arguments> <columns>
+	query "$1" "CREATE TABLE IF NOT EXISTS app.$2 ($4) ENGINE = $3 ORDER BY id" >/dev/null 2>&1
+	[ "$(engine_of "$1" app "$2")" = "Replicated${3%%(*}" ]
+}
+
+database_engine() { # database_engine <container> <database>: its engine there, - where the database is not
+	query "$1" "SELECT if(count() = 0, '-', any(engine)) FROM system.databases WHERE name = '$2'" 2>&1 | head -1
+}
+
 refuses() { # refuses <container> <sql> <text>: the server answers the statement with an error that carries the text
 	local answer
 	answer=$(query "$1" "$2" 2>&1) && return 1
@@ -381,7 +402,11 @@ grep -q 'may miss their rows' <<<"$conversion_log" &&
 is "the default database is replicated too" "$(query "$S1" "SELECT engine FROM system.databases WHERE name = 'default'")" "Replicated"
 is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
 is "the replica is named after the service id" "$(query "$S1" "SELECT DISTINCT replica_name FROM system.replicas")" "id-$S1"
-check "a table that would not replicate is refused" explicit_mergetree_is_refused "$S1"
+if replicates_plain_engines; then
+	check "a table written with a plain MergeTree is created replicated" plain_engine_is_made_replicated "$S1" plain_first MergeTree "id UInt64"
+else
+	check "a table that would not replicate is refused" explicit_mergetree_is_refused "$S1"
+fi
 check "the user made while standalone moves to Keeper" eventually 30 \
 	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT storage FROM system.users WHERE name = 'analyst'\")\" = replicated ]"
 check "and still reads through its role" reads_as "$S1" analyst analyst-pass-1
@@ -454,7 +479,53 @@ fi
 # Asked until the server answers with the refusal itself: a replicated
 # database asks Keeper first, and a Keeper session lost at that moment is
 # another error. A table that was created is never a pass.
-check "an explicit MergeTree is still refused" eventually 30 explicit_mergetree_is_refused "$S1"
+if replicates_plain_engines; then
+	check "an explicit MergeTree is created as ReplicatedMergeTree" eventually 30 plain_engine_is_made_replicated "$S1" plain_merge MergeTree "id UInt64"
+	written_on_one_read_on_the_other "and its rows reach the other replica" plain_merge
+	check "an engine with arguments keeps them" eventually 30 \
+		plain_engine_is_made_replicated "$S1" plain_replacing "ReplacingMergeTree(id)" "id UInt64"
+	written_on_one_read_on_the_other "and replicates too" plain_replacing
+	query "$S1" "CREATE MATERIALIZED VIEW app.plain_view ENGINE = SummingMergeTree ORDER BY id AS SELECT id FROM app.plain_merge" >/dev/null 2>&1
+	is "the inner table of a materialized view is made replicated too" \
+		"$(query "$S1" "SELECT engine FROM system.tables WHERE database = 'app' AND name = concat('.inner_id.', toString((SELECT uuid FROM system.tables WHERE database = 'app' AND name = 'plain_view')))")" "ReplicatedSummingMergeTree"
+	if [ "$(query "$S1" "SELECT count() FROM system.settings WHERE name = 'cloud_mode_engine'")" = 1 ]; then
+		check "with cloud_mode_engine = 0 the official refusal is back" eventually 30 plain_engine_is_refused_when_off "$S1"
+	fi
+	# The same server makes a database replicated on every replica, in the statement itself, and
+	# drops it on every replica. Each is asked once, right away: the next statement may reach the
+	# other replica.
+	query "$S2" "CREATE DATABASE made_plain" >/dev/null
+	is "a plain CREATE DATABASE is replicated on both replicas when the statement returns" \
+		"$(database_engine "$S1" made_plain),$(database_engine "$S2" made_plain)" "Replicated,Replicated"
+	is "under the path the wrapper keeps databases at" \
+		"$(query "$S1" "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/databases' AND name = 'made_plain'")" "1"
+	query "$S1" "CREATE TABLE made_plain.t (id UInt64) ENGINE = MergeTree ORDER BY id" >/dev/null
+	query "$S1" "INSERT INTO made_plain.t VALUES (1), (2)"
+	check "a table made in it on the other replica has its rows on both" eventually 30 count_is "$S2" made_plain.t 2
+	check "a second CREATE DATABASE fails as it always did" refuses "$S1" "CREATE DATABASE made_plain" 'already exists'
+	check "and IF NOT EXISTS passes" query "$S2" "CREATE DATABASE IF NOT EXISTS made_plain"
+	query "$S1" "CREATE DATABASE made_atomic ENGINE = Atomic" >/dev/null
+	is "ENGINE = Atomic is replicated the same way" \
+		"$(database_engine "$S1" made_atomic),$(database_engine "$S2" made_atomic)" "Replicated,Replicated"
+	query "$S1" "DROP DATABASE made_plain" >/dev/null
+	query "$S2" "DROP DATABASE made_atomic SYNC" >/dev/null
+	is "DROP DATABASE drops it on both replicas when the statement returns" \
+		"$(database_engine "$S1" made_plain),$(database_engine "$S2" made_plain),$(database_engine "$S1" made_atomic),$(database_engine "$S2" made_atomic)" "-,-,-,-"
+	is "and Keeper no longer lists it" \
+		"$(query "$S1" "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/databases' AND name IN ('made_plain', 'made_atomic')")" "0"
+	if [ "$(query "$S1" "SELECT count() FROM system.settings WHERE name = 'cloud_mode_engine'")" = 1 ]; then
+		# On the second replica: the first one registers databases, and its wrapper makes an
+		# empty database of another engine replicated within a pass, whatever made it.
+		docker exec "$S2" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user "$ADMIN" --password "$PASSWORD" \
+			--cloud_mode_engine 0 --query "CREATE DATABASE on_one_replica ENGINE = Atomic" >/dev/null 2>&1
+		is "with cloud_mode_engine = 0 a database is made as the official server makes it" \
+			"$(database_engine "$S2" on_one_replica),$(database_engine "$S1" on_one_replica)" "Atomic,-"
+		docker exec "$S2" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user "$ADMIN" --password "$PASSWORD" \
+			--cloud_mode_engine 0 --query "DROP DATABASE on_one_replica" >/dev/null 2>&1
+	fi
+else
+	check "an explicit MergeTree is still refused" eventually 30 explicit_mergetree_is_refused "$S1"
+fi
 if refuses_tables_without_rows_of_their_own "$S1"; then
 	check "and so is a Distributed table" eventually 30 \
 		refuses "$S1" "CREATE TABLE app.over_replicas AS app.written_path ENGINE = Distributed(app, app, written_path, rand())" 'are allowed in a Replicated database'
@@ -653,6 +724,17 @@ ddl_took=$((SECONDS - ddl_started))
 [ "$ddl_took" -le 45 ] &&
 	pass "and the query does not wait three minutes for the dead replica (${ddl_took}s)" ||
 	fail "and the query does not wait three minutes for the dead replica (${ddl_took}s, limit 45s)"
+# A query sent ON CLUSTER waits for every host of the cluster. From 24.11 the
+# same mode leaves the dead one out; from 24.1 to 24.10 it does not, and the
+# wrapper bounds the wait there as it does before 24.1.
+on_cluster_started=$SECONDS
+query "$S2" "CREATE DATABASE made_on_cluster ON CLUSTER app ENGINE = Replicated('/clickhouse/databases/made_on_cluster', '{shard}', '{replica}')" >/dev/null 2>&1 &&
+	pass "a query sent ON CLUSTER runs with a replica down" ||
+	fail "a query sent ON CLUSTER runs with a replica down"
+on_cluster_took=$((SECONDS - on_cluster_started))
+[ "$on_cluster_took" -le 45 ] &&
+	pass "and it does not wait three minutes for the dead replica either (${on_cluster_took}s)" ||
+	fail "and it does not wait three minutes for the dead replica either (${on_cluster_took}s, limit 45s)"
 if declares_all_replicas "$S2"; then
 	check "all_replicas leaves the dead replica out" eventually 60 answer "$S2" all_replicas "id-$S2"
 else
@@ -669,6 +751,9 @@ check "and catches up" eventually 30 count_is "$S1" app.events 100012
 check "and gets the table made while it was down" eventually 30 \
 	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query 'EXISTS TABLE app.made_while_down')\" = 1 ]"
 query "$S2" "DROP TABLE app.made_while_down SYNC" >/dev/null 2>&1
+check "and gets the database made ON CLUSTER while it was down" eventually 30 \
+	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query 'EXISTS DATABASE made_on_cluster')\" = 1 ]"
+query "$S2" "DROP DATABASE made_on_cluster ON CLUSTER app SYNC" >/dev/null 2>&1
 one_query_reaches "one query reaches it again" 30 "$S2" "id-$S1,id-$S2"
 is "its CA is the same after the restart" "$(fingerprint "$S1" ca.crt)" "$CA"
 is "the second start converted nothing more" "$(docker logs "$S1" 2>&1 | grep -c 'database declared replicated')" "2"
@@ -708,6 +793,25 @@ one_query_reaches "one query still answers one row for each of the three" 30 "$S
 
 S2_LOG=$(docker logs "$S2" 2>&1)
 is "the edge's probes leave no error in a replica's log" "$(grep -c 'Broken pipe' <<<"$S2_LOG" || true)" "0"
+
+echo "== a replica comes back with an empty volume"
+# A volume that was wiped or replaced: the same service, so the same name in
+# Keeper, where its databases and tables are still registered for the volume
+# it lost. Upstream refuses to join over them, for good.
+docker rm -f "$S3" >/dev/null
+docker volume rm "$S3" >/dev/null
+member "$S3"
+check "/health answers 200" wait_healthy "$S3" 180
+check "it has every row again" eventually 60 count_is "$S3" app.events 100015
+grep -q 'the volume was replaced' <<<"$(docker logs "$S3" 2>&1)" &&
+	pass "its log says what it dropped, and why" || fail "its log says what it dropped, and why"
+is "Keeper lists it once" "$(query "$S1" "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/databases/app/replicas'")" "3"
+is "none of its tables is read-only" "$(query "$S3" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
+query "$S3" "INSERT INTO app.events SELECT number + 4000000, 'new-volume' FROM numbers(2)"
+check "a write on it reaches the others" eventually 30 count_is "$S1" app.events 100017
+query "$S1" "ALTER TABLE app.events DELETE WHERE v = 'new-volume' SETTINGS mutations_sync = 2" >/dev/null
+check "and a delete on another reaches it" eventually 30 count_is "$S3" app.events 100015
+one_query_reaches "one query answers one row for each of the three again" 30 "$S1" "id-$S1,id-$S2,id-$S3"
 
 echo "== a replica that starts while the first is down"
 S4="$PREFIX-s4"

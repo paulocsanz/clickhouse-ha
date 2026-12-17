@@ -1,4 +1,10 @@
 ARG CLICKHOUSE_VERSION=26.8
+# The server binary. `official` keeps the one of the upstream image. `railway` replaces it with
+# Railway's build of the same release, taken from CLICKHOUSE_ENGINE_IMAGE (an image that holds it at
+# /clickhouse): in a replicated database it creates a table written with a plain MergeTree-family
+# engine as the Replicated engine of the same name, where the official server refuses the table.
+ARG CLICKHOUSE_ENGINE=official
+ARG CLICKHOUSE_ENGINE_IMAGE=scratch
 
 # ============================================================
 # Rust builder stage (statically linked with musl)
@@ -19,9 +25,32 @@ FROM scratch AS rust-binaries
 COPY --from=rust-builder /build/target/release/clickhouse-wrapper /clickhouse-wrapper
 
 # ============================================================
-# Final stage: the official ClickHouse server with the wrapper in front
+# The server: the upstream image as it is, or with Railway's build of its binary
 # ============================================================
-FROM clickhouse/clickhouse-server:${CLICKHOUSE_VERSION}
+FROM ${CLICKHOUSE_ENGINE_IMAGE} AS engine-binary
+
+FROM clickhouse/clickhouse-server:${CLICKHOUSE_VERSION} AS engine-official
+
+FROM engine-official AS engine-railway
+USER root
+COPY clickhouse-wrapper/engine-features.sh /tmp/engine-features.sh
+RUN clickhouse-local --query "SELECT version()" >/tmp/upstream-version \
+    && sh /tmp/engine-features.sh | LC_ALL=C sort -u >/tmp/upstream-features
+COPY --from=engine-binary --chmod=755 /clickhouse /usr/bin/clickhouse
+# The build must be of the release the upstream image carries: its configuration, its entrypoint
+# and the wrapper's reading of the version all assume that release. And it must offer everything
+# the upstream binary offers: a server whose tables use an engine the new binary lacks does not start.
+RUN test "$(clickhouse-local --query 'SELECT version()')" = "$(cat /tmp/upstream-version)" \
+    && sh /tmp/engine-features.sh | LC_ALL=C sort -u >/tmp/railway-features \
+    && LC_ALL=C comm -23 /tmp/upstream-features /tmp/railway-features >/tmp/missing-features \
+    && if [ -s /tmp/missing-features ]; then echo "Railway's build lacks:"; cat /tmp/missing-features; exit 1; fi \
+    && rm /tmp/upstream-version /tmp/upstream-features /tmp/railway-features /tmp/missing-features /tmp/engine-features.sh \
+    && mkdir -p /usr/share/clickhouse-wrapper && echo railway >/usr/share/clickhouse-wrapper/engine
+
+# ============================================================
+# Final stage: the ClickHouse server with the wrapper in front
+# ============================================================
+FROM engine-${CLICKHOUSE_ENGINE}
 
 USER root
 

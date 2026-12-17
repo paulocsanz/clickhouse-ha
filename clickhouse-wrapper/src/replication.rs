@@ -67,6 +67,89 @@ pub fn is_plain_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The one shard every replica is in (the `shard` macro, server_config.rs).
+const SHARD: &str = "1";
+
+/// Under what name Keeper lists a replica of a database: `<shard>|<replica>`.
+fn database_replica(replica: &str) -> String {
+    format!("{SHARD}|{replica}")
+}
+
+/// A string literal at the start of `text`: what it holds, and what follows
+/// its closing quote.
+fn take_literal(text: &str) -> Option<(String, &str)> {
+    let rest = skip_literal(text)?;
+    let inside = &text[1..text.len() - rest.len() - 1];
+    let mut value = String::with_capacity(inside.len());
+    let mut chars = inside.chars();
+    while let Some(c) = chars.next() {
+        value.push(if c == '\\' { chars.next()? } else { c });
+    }
+    Some((value, rest))
+}
+
+/// A table's name from the name Keeper lists its definition under, which is
+/// the name of its metadata file (`%2E` for a dot).
+fn unescape_file_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| name.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Where a replicated table keeps its replicas in Keeper, and under what
+/// name this server's is listed there, read from the definition Keeper holds
+/// for the table: the path and the name written in it, or the server's
+/// defaults, with the macros filled in. `None` for a table that is not
+/// replicated, and for one whose path has a macro this server does not
+/// declare.
+fn table_registration(
+    database: &str,
+    listed_as: &str,
+    definition: &str,
+    macros: &[(String, String)],
+) -> Option<(String, String)> {
+    if is_materialized_view(definition) {
+        return None;
+    }
+    let line = definition.lines().find(|l| l.starts_with("ENGINE = Replicated"))?;
+    let written = line.split_once('(').and_then(|(_, arguments)| {
+        let (path, rest) = take_literal(arguments)?;
+        let (replica, _) = take_literal(rest.strip_prefix(", ")?)?;
+        Some((path, replica))
+    });
+    let (path, replica) =
+        written.unwrap_or_else(|| ("/clickhouse/tables/{uuid}/{shard}".to_string(), "{replica}".to_string()));
+    let table = unescape_file_name(listed_as);
+    let fill = |text: String| {
+        let mut text = text
+            .replace("{uuid}", table_uuid(definition).unwrap_or("{uuid}"))
+            .replace("{database}", database)
+            .replace("{table}", &table);
+        for (name, value) in macros {
+            text = text.replace(&format!("{{{name}}}"), value);
+        }
+        (!text.contains('{')).then_some(text)
+    };
+    Some((format!("{}/replicas", fill(path)?.trim_end_matches('/')), fill(replica)?))
+}
+
 pub fn replicated_engine(database: &str) -> String {
     format!("Replicated('{KEEPER_DATABASES}/{database}', '{{shard}}', '{{replica}}')")
 }
@@ -614,6 +697,13 @@ pub struct InPlace {
     pub converting: Arc<AtomicBool>,
 }
 
+/// One table definition as Keeper lists it for a database.
+#[derive(serde::Deserialize)]
+struct Listed {
+    name: String,
+    value: String,
+}
+
 pub struct Reconciler {
     config: ReplicationConfig,
     client: Client,
@@ -744,6 +834,93 @@ impl Reconciler {
             listed.push((database.clone(), tables.len() as u64));
         }
         Ok(listed)
+    }
+
+    /// Drop what Keeper holds under this replica's name for a database this
+    /// node is about to create.
+    ///
+    /// The name is the service id. A registration that is there while the
+    /// database is not here was made by this same service on a volume it no
+    /// longer has (wiped, or replaced by an empty one). The server refuses
+    /// to join over it (`REPLICA_ALREADY_EXISTS`: the database it creates has
+    /// another UUID) and nothing else removes it, so the replica would never
+    /// be healthy again.
+    ///
+    /// The tables go first. Every replicated table of the database has a
+    /// replica of this server under its own path, and the tables the
+    /// database brings back would be refused the same way. Only the tables
+    /// Keeper lists for this database are looked at: nothing here is creating
+    /// them, since the database does not exist yet.
+    ///
+    /// A replica that is running is left alone, here and by the server, so a
+    /// second service started with the same id takes nothing from the first:
+    /// the pass fails and is tried again.
+    async fn forget_lost_volume(&self, database: &str) -> Result<()> {
+        let path = format!("{KEEPER_DATABASES}/{database}");
+        let own = database_replica(&self.config.replica);
+        let replicas = format!("{path}/replicas");
+        if !registration::children(&self.client, &replicas).await?.contains(&own) {
+            return Ok(());
+        }
+        // The container that held the volume may have died seconds ago: its
+        // Keeper session, and with it the server's refusal, lasts a little
+        // longer. Asked here, so that waiting leaves no error in the log.
+        if registration::children(&self.client, &format!("{replicas}/{own}"))
+            .await?
+            .contains("active")
+        {
+            bail!("the replica that held {database} before has not left Keeper yet");
+        }
+        warn!(
+            database,
+            "Keeper lists this replica for a database its volume does not have: \
+             the volume was replaced. Dropping what the old one registered"
+        );
+        let macros: Vec<(String, String)> = self
+            .query("SELECT macro, substitution FROM system.macros FORMAT TSVRaw")
+            .await?
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        let definitions = self
+            .query(&format!(
+                "SELECT name, value FROM system.zookeeper WHERE path = '{path}/metadata' FORMAT JSONEachRow"
+            ))
+            .await?;
+        for line in definitions.lines() {
+            let listed: Listed = serde_json::from_str(line).context("unexpected answer for the tables Keeper lists")?;
+            let Some((list, name)) = table_registration(database, &listed.name, &listed.value, &macros) else {
+                continue;
+            };
+            // `IN`, not `=`: a path that is missing is left out instead of
+            // being an error, and a table dropped since has none.
+            let registered = self
+                .query(&format!(
+                    "SELECT count() FROM system.zookeeper WHERE path IN ({}) AND name = {} FORMAT TSVRaw",
+                    conversion::literal(&list),
+                    conversion::literal(&name)
+                ))
+                .await?;
+            if registered.trim() == "0" {
+                continue;
+            }
+            let table = list.trim_end_matches("/replicas");
+            self.query(&format!(
+                "SYSTEM DROP REPLICA {} FROM ZKPATH {}",
+                conversion::literal(&name),
+                conversion::literal(table)
+            ))
+            .await
+            .with_context(|| format!("cannot drop the old replica of {table}"))?;
+        }
+        self.query(&format!(
+            "SYSTEM DROP DATABASE REPLICA {} FROM ZKPATH '{path}'",
+            conversion::literal(&own)
+        ))
+        .await
+        .with_context(|| format!("cannot drop the old replica of {database}"))?;
+        Ok(())
     }
 
     async fn apply(&self, action: &Action) -> Result<()> {
@@ -1045,6 +1222,11 @@ impl Reconciler {
             }
         }
         for action in &actions {
+            if let Action::Create { database, .. } = action {
+                if in_keeper.contains(database) {
+                    self.forget_lost_volume(database).await?;
+                }
+            }
             match action {
                 // A database that cannot be converted now does not hold back
                 // the rest of the pass: the other databases, and what
@@ -1161,6 +1343,41 @@ mod tests {
     }
 
     const TABLE: &str = "ATTACH TABLE _ UUID '3882fe35-3115-4cc7-abff-826077fd6958'\n(\n    `id` UInt64\n)\nENGINE = ReplacingMergeTree\nORDER BY id\n";
+
+    #[test]
+    fn a_lost_volume_is_looked_for_where_each_table_registered_it() {
+        let macros = vec![
+            ("shard".to_string(), "1".to_string()),
+            ("replica".to_string(), "svc-1".to_string()),
+        ];
+        let uuid = "97bbdd93-3807-4c46-b230-0123834ec492";
+        let table = |engine: &str| format!("ATTACH TABLE _ UUID '{uuid}'\n(\n    `x` UInt8\n)\nENGINE = {engine}\nORDER BY x\n");
+        let found = |listed_as: &str, engine: &str| table_registration("app", listed_as, &table(engine), &macros);
+        let by_uuid = Some((format!("/clickhouse/tables/{uuid}/1/replicas"), "svc-1".to_string()));
+
+        assert_eq!(database_replica("svc-1"), "1|svc-1");
+        // The server's own path, written out or left to it.
+        assert_eq!(found("t", "ReplicatedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')"), by_uuid);
+        assert_eq!(found("t", "ReplicatedMergeTree"), by_uuid);
+        assert_eq!(found("t", "ReplicatedReplacingMergeTree(ver)"), by_uuid);
+        // A path and a name of the user's (kept as written up to 24.8).
+        assert_eq!(
+            found("my%2Etable", "ReplicatedMergeTree('/clickhouse/tables/{shard}/{database}/{table}/', 'r\\'1')"),
+            Some(("/clickhouse/tables/1/app/my.table/replicas".to_string(), "r'1".to_string()))
+        );
+        // Not replicated, a macro nobody declares, a view over its inner table.
+        assert_eq!(found("t", "MergeTree"), None);
+        assert_eq!(found("t", "ReplicatedMergeTree('/x/{cluster}/{table}', '{replica}')"), None);
+        assert_eq!(
+            table_registration(
+                "app",
+                "mv",
+                &format!("ATTACH MATERIALIZED VIEW _ UUID '{uuid}' TO INNER UUID '{uuid}'\n(\n    `x` UInt8\n)\nENGINE = ReplicatedSummingMergeTree('/clickhouse/tables/{{uuid}}/{{shard}}', '{{replica}}')\nORDER BY x\nAS SELECT 1\n"),
+                &macros
+            ),
+            None
+        );
+    }
 
     #[test]
     fn metadata_gives_the_uuid_and_the_engine() {

@@ -220,6 +220,7 @@ fn render_replication(replication: &ReplicationConfig, cluster_macro: Option<&st
          \x20       <shard>1</shard>\n\
          \x20       <replica>{}</replica>\n\
          {cluster_macro}\
+         {databases}\
          \x20   </macros>\n\
          \x20   <interserver_http_host>{}</interserver_http_host>\n\
          \x20   <interserver_http_credentials>\n\
@@ -228,10 +229,35 @@ fn render_replication(replication: &ReplicationConfig, cluster_macro: Option<&st
          \x20   </interserver_http_credentials>\n",
         escape(&replication.replica),
         escape(&replication.interserver_host),
-        escape(&replication.interserver_password)
+        escape(&replication.interserver_password),
+        databases = render_replicated_databases(replication.database.as_deref()),
     ));
     xml.push_str(&crate::access::render_user_directories());
     xml
+}
+
+/// Two macros that Railway's build of the server reads (engine/make-patch.py):
+/// with them, a plain `CREATE DATABASE` makes the database `Replicated` under
+/// that path, on every replica of that cluster in the statement itself, and
+/// `DROP DATABASE` of a replicated database runs on every replica too. The
+/// official server does nothing with them. They are macros because the server
+/// takes any macro and, from 25.x, does not start on a configuration element
+/// it does not know.
+///
+/// The cluster is the one of the configured database (`CLICKHOUSE_DB`), on
+/// every release: a statement run on a cluster only needs each replica to
+/// find itself in the list, which holds from 23.3. A replica has that cluster
+/// once it has the database, so nothing here acts while it is joining. Not
+/// declared without a `CLICKHOUSE_DB`, or with one the reconciler leaves
+/// alone.
+fn render_replicated_databases(database: Option<&str>) -> String {
+    match database {
+        Some(database) if crate::replication::is_plain_name(database) => format!(
+            "        <railway_databases_path>{KEEPER_DATABASES}</railway_databases_path>\n\
+             \x20       <railway_databases_cluster>{database}</railway_databases_cluster>\n"
+        ),
+        _ => String::new(),
+    }
 }
 
 /// What lets a query on one replica run on the others.
@@ -380,6 +406,11 @@ fn render_clusters(own_host: &str, between: &BetweenReplicas) -> String {
 /// (`distributed_ddl_output_mode`, the `_only_active` values).
 const FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY: (u32, u32) = (24, 1);
 
+/// The first release where a query sent `ON CLUSTER` waits for the hosts that
+/// are up only, under the same mode. From 24.1 to 24.10 the mode covers a
+/// replicated database's own queries and not `ON CLUSTER`.
+const FIRST_RELEASE_WHOSE_ON_CLUSTER_WAITS_FOR_THE_ACTIVE_ONLY: (u32, u32) = (24, 11);
+
 /// What a DDL query waits for, when it does not wait for the active replicas
 /// only: this long, and then it answers without the replica that is missing.
 const DDL_WAIT_SECONDS: u32 = 30;
@@ -395,6 +426,11 @@ const DDL_WAIT_SECONDS: u32 = 30;
 /// [`DDL_WAIT_SECONDS`] and answers with an empty status for the replica that
 /// did not report.
 ///
+/// From 24.1 to 24.10 a query sent `ON CLUSTER` still waits for every host of
+/// the cluster, three minutes with one down: there the wait is
+/// [`DDL_WAIT_SECONDS`] too, which a replicated database's own query reaches
+/// only when a replica that is up has not applied it by then.
+///
 /// The mode is `null_status_on_timeout_only_active`, not `throw_only_active`:
 /// 24.1 stops waiting with that one too, and then raises the timeout it did
 /// not wait for.
@@ -405,9 +441,14 @@ fn render_ddl_settings(release: Option<(u32, u32)>) -> String {
     let Some(release) = release else {
         return String::new();
     };
-    if release >= FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY {
+    if release >= FIRST_RELEASE_WHOSE_ON_CLUSTER_WAITS_FOR_THE_ACTIVE_ONLY {
         "            <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n"
             .to_string()
+    } else if release >= FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY {
+        format!(
+            "            <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n\
+             \x20           <distributed_ddl_task_timeout>{DDL_WAIT_SECONDS}</distributed_ddl_task_timeout>\n"
+        )
     } else {
         format!(
             "            <distributed_ddl_output_mode>null_status_on_timeout</distributed_ddl_output_mode>\n\
@@ -861,6 +902,17 @@ mod tests {
     }
 
     #[test]
+    fn the_server_is_told_where_a_database_made_later_goes() {
+        assert_eq!(
+            render_replicated_databases(Some("railway")),
+            "        <railway_databases_path>/clickhouse/databases</railway_databases_path>\n        \
+             <railway_databases_cluster>railway</railway_databases_cluster>\n"
+        );
+        assert_eq!(render_replicated_databases(None), "");
+        assert_eq!(render_replicated_databases(Some("my-db")), "");
+    }
+
+    #[test]
     fn the_macro_cluster_is_written_next_to_shard_and_replica() {
         let replication = ReplicationConfig {
             keeper_hosts: vec![("k1.internal".into(), 9181)],
@@ -896,11 +948,19 @@ mod tests {
     fn ddl_does_not_wait_for_a_replica_that_is_down() {
         let active_only = "<profiles>\n        <default>\n            \
              <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n";
-        let xml = render_replication_profile("railway", Some((24, 1)));
+        let xml = render_replication_profile("railway", Some((24, 11)));
         assert!(xml.contains(&format!(
             "{active_only}        </default>\n        <railway_replicated>"
         )));
         assert!(!xml.contains("distributed_ddl_task_timeout"));
+        // From 24.1 to 24.10 the mode leaves `ON CLUSTER` out: a bounded wait too.
+        for release in [(24, 1), (24, 8), (24, 10)] {
+            let xml = render_replication_profile("railway", Some(release));
+            assert!(xml.contains(&format!(
+                "{active_only}            <distributed_ddl_task_timeout>30</distributed_ddl_task_timeout>\n        \
+                 </default>\n        <railway_replicated>"
+            )));
+        }
         // Before 24.1 the server has no such mode: a bounded wait instead.
         let old = render_replication_profile("railway", Some((23, 12)));
         assert!(old.contains(

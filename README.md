@@ -178,16 +178,23 @@ What turning replication on does to a server that has data, with no query from y
   |---|---|
   | `ENGINE = ReplicatedMergeTree`, with or without a Keeper path and a replica name | Replicated. From 24.9 the table lives under the server's own path whatever path was written; up to 24.8, under the path written |
   | `ON CLUSTER <name>` | From 26.1, dropped whatever the name, `'{cluster}'` and `default` included: the database already runs the statement on every replica. Before 26.1 the server takes only the database's own name (`ON CLUSTER railway` for a table in `railway`) and refuses any other (`ON CLUSTER is not allowed for Replicated database`); it has no setting for that |
-  | `ENGINE = MergeTree` | Refused by the official server (`Only tables with a replicated engine ... are allowed in a Replicated database`): the table would hold different rows on each replica, and the official binary has no setting that turns the engine into its replicated form |
+  | `ENGINE = MergeTree`, or another engine of that family | On an image with Railway's build of the server (below): created with the `Replicated` engine of the same name, arguments kept, the inner table of a materialized view included. On an image with the official binary: refused (`Only tables with a replicated engine ... are allowed in a Replicated database`), because the table would hold different rows on each replica and the official binary has no setting that turns the engine into its replicated form |
   | `ENGINE = Distributed` | Refused the same way up to 26.10; 26.11 takes it. From 26.3 the database's cluster is declared with `internal_replication`, so an `INSERT` through a `Distributed` table over it (`Distributed(railway, railway, <table>)` for a table in `railway`) writes each row once on every replica. There is one shard: reading and writing the table itself does the same |
 
 - The macro `cluster` is declared from 24.9, for paths like `/clickhouse/tables/{cluster}/{shard}/{table}`:
   `all_replicas` up to 25.11, the name of `CLICKHOUSE_DB` from 25.12 (not declared there without that variable).
   Its value changes with the release, so it is not declared up to 24.8, where a path is stored as written.
-- A database created later with plain `CREATE DATABASE` starts on the replica that got the statement: upstream has
-  no setting that makes it replicated. From 25.8 the wrapper converts it where it stands, on whichever replica it
-  is, with no restart: the database is detached, its files are rewritten as at a start, it is attached again and
-  registered, and the other replicas create it and fetch its rows.
+- A database created later, and `DROP DATABASE`:
+
+  | | Railway's build of the server (below) | The official server |
+  |---|---|---|
+  | `CREATE DATABASE <name>` | `Replicated`, on every replica when the statement returns | On the replica that got the statement; from 25.8 the wrapper then converts it where it stands (below the table). Write `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other replicas pick it up within 15 seconds; add `ON CLUSTER <CLICKHOUSE_DB>` and they have it when the statement returns |
+  | `DROP DATABASE <name>` | Dropped on every replica when the statement returns | Dropped on that replica only; `ON CLUSTER <CLICKHOUSE_DB>` drops it on every one |
+
+  A database that starts on one replica (the right column): upstream has no setting that makes it replicated. From
+  25.8 the wrapper converts it where it stands, on whichever replica it is, with no restart: the database is
+  detached, its files are rewritten as at a start, it is attached again and registered, and the other replicas
+  create it and fetch its rows.
   - It waits until two looks, 15 seconds apart, find the database unchanged (no table created, no part written, no
     merge running), so that a script still filling it is not interrupted.
   - It takes about five seconds. For a moment of them the database is not there, and until the end its tables are
@@ -209,6 +216,22 @@ What turning replication on does to a server that has data, with no query from y
   was killed counts as up until its Keeper session ends, some seconds later. Before 24.1 the server has no such
   mode; there the query waits 30 seconds (`distributed_ddl_task_timeout`) and answers with an empty status for
   the replica that did not report (`null_status_on_timeout`).
+  A query sent `ON CLUSTER` (`CREATE DATABASE`, `CREATE USER`) waits for every host of the cluster. From 24.11 the
+  same mode leaves out the one that is down. From 24.1 to 24.10 it does not, so there the wrapper sets the
+  30 seconds too: such a query answers after 30 seconds with an empty status for the replica that is down, and
+  that one runs it when it is back. A query of a replicated database reaches those 30 seconds only when a
+  replica that is up has not applied the change by then; it gets the same empty status and no error.
+- A replica that comes back with an empty volume (wiped, or replaced by a new one) joins again by itself, the
+  first replica included. Keeper still lists its databases and tables under its name, for the volume it lost, and
+  upstream refuses to join over them (`REPLICA_ALREADY_EXISTS`), for good. The name is the service id, so those
+  registrations can only be its own: once the container that held them has left Keeper, the wrapper drops them
+  and the replica fetches everything from the others (34 seconds for a small database, on 26.8 and 23.3). The log
+  says so for each database. A table made with a Keeper path of its own is found from its definition; one whose
+  path has a macro the server does not declare is not, and holds the replica back.
+- A replica whose service was deleted stays listed in Keeper: nothing there tells a deleted service from a stopped
+  one. No query waits for it (above), but one sent to the database's cluster fails on it without
+  `skip_unavailable_shards`. To remove it, on any replica, with the deleted service's id:
+  `SYSTEM DROP REPLICA '<service id>'`, then `SYSTEM DROP DATABASE REPLICA '1|<service id>'`.
 
 Turning replication off (removing `CLICKHOUSE_REPLICATION_ENABLED`, which is what reverting the cluster to a
 standalone service does) is the same thing backwards, at the next start:
@@ -328,6 +351,57 @@ test/e2e-ha.sh
 `CLICKHOUSE_VERSION` (build argument, default `26.8`) picks the upstream tag. The e2e builds the image and runs
 every scenario against real containers; it removes what it creates. `e2e-ha.sh` does the same for a cluster: Keeper,
 a standalone server with data turned into a replica, more replicas, the edge, and a node of each kind dying.
+
+### Railway's build of the server
+
+The official server refuses `ENGINE = MergeTree` in a replicated database, and an application written for one
+server writes exactly that. ClickHouse Cloud turns the engine into its replicated form inside the server; the
+open-source binary has the setting for it (`cloud_mode_engine`) and no code behind it. An image built with
+`--build-arg CLICKHOUSE_ENGINE=railway --build-arg CLICKHOUSE_ENGINE_IMAGE=<image with the binary at /clickhouse>`
+carries the same release compiled with two changes. The first, for tables:
+
+- It acts only where the official server refuses the table: `database_replicated_allow_only_replicated_engine = 1`
+  (the profile of `CLICKHOUSE_USER`), a `Replicated` database, a `CREATE` that is not an `ATTACH` and not temporary.
+- An engine whose name ends in `MergeTree` and has a `Replicated` twin gets that twin; its arguments stay
+  (`ReplacingMergeTree(ver)` becomes `ReplicatedReplacingMergeTree(ver)`). `Log`, `Memory`, `Distributed` and
+  the rest are untouched.
+- `SET cloud_mode_engine = 0` turns it off for a query, from 24.8. 23.3 has no such setting and no switch.
+- A database that is not replicated, and a standalone server, behave as the official binary does.
+
+The second, for databases. The official server makes a database on the replica that got the statement and has no
+setting for anything else (`default_database_engine` takes `Atomic` or `Ordinary`), so a migration that creates
+its own database finds it on one replica and "database does not exist" on the others:
+
+- `CREATE DATABASE <name>` with no engine, or with `ENGINE = Atomic`, makes the database `Replicated` under
+  `/clickhouse/databases/<name>`, and runs on every replica (`ON CLUSTER`, added by the server). A name that is
+  not letters, digits and `_`, and any other engine, are left to the official behaviour.
+- `DROP DATABASE` of a replicated database runs on every replica the same way.
+- Both answer as a statement run on a cluster does: a row for each replica, and no wait for one that is down
+  (above); that one makes or drops the database when it is back.
+- It acts under the same settings as the first change (and `SET cloud_mode_engine = 0` turns it off the same way),
+  and only on a server with the macros `railway_databases_cluster` and `railway_databases_path`: the wrapper
+  declares them on a replica, with the cluster of `CLICKHOUSE_DB`, and not without that variable. A replica has
+  that cluster once it has joined, so the database the entrypoint makes at the first start is made as before.
+- The build is not the official one's profile (no ThinLTO, no PGO). The image fails to build unless the
+  binary reports the release of the upstream image it replaces and offers everything that image's binary
+  offers by name: functions, table engines and table functions, database engines, formats, data types,
+  settings, and the optional parts it was built with (`clickhouse-wrapper/engine-features.sh`).
+
+The file `/usr/share/clickhouse-wrapper/engine` holds `railway` in such an image; the cluster suite reads it and
+checks the behaviour above instead of the refusal.
+
+The change and the way the binary is built are in `engine/`: `make-patch.py` writes the edit into a checkout of
+the release (two functions in `src/Interpreters/InterpreterCreateQuery.cpp` and one in `InterpreterDropQuery.cpp`,
+spelled the way that release spells settings), and `build-release.sh` compiles it inside a builder image, for
+amd64 or arm64:
+
+```sh
+docker volume create ch-engine
+docker build --build-arg LLVM_VERSION=19 -t ch-engine-builder:19 engine/builder   # the compiler the release was made with
+docker run --rm -v ch-engine:/work -v "$PWD/engine:/patch:ro" -e TAG=v24.12.6.70-stable -e TARGET=x86_64 \
+  ch-engine-builder:19 bash -c 'cp /patch/build-release.sh /tmp/b.sh && bash /tmp/b.sh'
+# /work/out/v24.12.6.70-stable/x86_64/clickhouse, and engine.patch beside it
+```
 
 ### Upstream versions
 
