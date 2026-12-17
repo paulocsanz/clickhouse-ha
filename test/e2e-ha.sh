@@ -726,8 +726,9 @@ ddl_took=$((SECONDS - ddl_started))
 	pass "and the query does not wait three minutes for the dead replica (${ddl_took}s)" ||
 	fail "and the query does not wait three minutes for the dead replica (${ddl_took}s, limit 45s)"
 # A query sent ON CLUSTER waits for every host of the cluster. From 24.11 the
-# same mode leaves the dead one out; from 24.1 to 24.10 it does not, and the
-# wrapper bounds the wait there as it does before 24.1.
+# same mode leaves the dead one out; from 24.1 to 24.10 it does not, and on
+# 25.8 and 25.9 it finds no host up on the database's own cluster and waits for
+# them all. The wrapper bounds the wait there as it does before 24.1.
 on_cluster_started=$SECONDS
 query "$S2" "CREATE DATABASE made_on_cluster ON CLUSTER app ENGINE = Replicated('/clickhouse/databases/made_on_cluster', '{shard}', '{replica}')" >/dev/null 2>&1 &&
 	pass "a query sent ON CLUSTER runs with a replica down" ||

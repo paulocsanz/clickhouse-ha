@@ -411,6 +411,21 @@ const FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY: (u32, u32) = (24, 1);
 /// replicated database's own queries and not `ON CLUSTER`.
 const FIRST_RELEASE_WHOSE_ON_CLUSTER_WAITS_FOR_THE_ACTIVE_ONLY: (u32, u32) = (24, 11);
 
+/// The releases after that one where `ON CLUSTER` waits for every host all the
+/// same, on a replicated database's own cluster. 25.8 and 25.9 list the
+/// replicas there by the container's hostname (host_name.rs), and the server
+/// marks itself as up under the name the replicas reach each other at. The
+/// query looks for the mark under the first name, finds it for no host, and
+/// then waits for all of them.
+const RELEASES_WHOSE_ON_CLUSTER_FINDS_NO_HOST_UP: std::ops::Range<(u32, u32)> = (25, 8)..(25, 10);
+
+/// Whether a query sent `ON CLUSTER` stops waiting for a host that is down by
+/// itself, under the `_only_active` mode.
+fn on_cluster_waits_for_the_active_only(release: (u32, u32)) -> bool {
+    release >= FIRST_RELEASE_WHOSE_ON_CLUSTER_WAITS_FOR_THE_ACTIVE_ONLY
+        && !RELEASES_WHOSE_ON_CLUSTER_FINDS_NO_HOST_UP.contains(&release)
+}
+
 /// What a DDL query waits for, when it does not wait for the active replicas
 /// only: this long, and then it answers without the replica that is missing.
 const DDL_WAIT_SECONDS: u32 = 30;
@@ -426,10 +441,10 @@ const DDL_WAIT_SECONDS: u32 = 30;
 /// [`DDL_WAIT_SECONDS`] and answers with an empty status for the replica that
 /// did not report.
 ///
-/// From 24.1 to 24.10 a query sent `ON CLUSTER` still waits for every host of
-/// the cluster, three minutes with one down: there the wait is
-/// [`DDL_WAIT_SECONDS`] too, which a replicated database's own query reaches
-/// only when a replica that is up has not applied it by then.
+/// From 24.1 to 24.10, and on 25.8 and 25.9, a query sent `ON CLUSTER` still
+/// waits for every host of the cluster, three minutes with one down: there the
+/// wait is [`DDL_WAIT_SECONDS`] too, which a replicated database's own query
+/// reaches only when a replica that is up has not applied it by then.
 ///
 /// The mode is `null_status_on_timeout_only_active`, not `throw_only_active`:
 /// 24.1 stops waiting with that one too, and then raises the timeout it did
@@ -441,7 +456,7 @@ fn render_ddl_settings(release: Option<(u32, u32)>) -> String {
     let Some(release) = release else {
         return String::new();
     };
-    if release >= FIRST_RELEASE_WHOSE_ON_CLUSTER_WAITS_FOR_THE_ACTIVE_ONLY {
+    if on_cluster_waits_for_the_active_only(release) {
         "            <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n"
             .to_string()
     } else if release >= FIRST_RELEASE_THAT_WAITS_FOR_THE_ACTIVE_ONLY {
@@ -948,13 +963,16 @@ mod tests {
     fn ddl_does_not_wait_for_a_replica_that_is_down() {
         let active_only = "<profiles>\n        <default>\n            \
              <distributed_ddl_output_mode>null_status_on_timeout_only_active</distributed_ddl_output_mode>\n";
-        let xml = render_replication_profile("railway", Some((24, 11)));
-        assert!(xml.contains(&format!(
-            "{active_only}        </default>\n        <railway_replicated>"
-        )));
-        assert!(!xml.contains("distributed_ddl_task_timeout"));
-        // From 24.1 to 24.10 the mode leaves `ON CLUSTER` out: a bounded wait too.
-        for release in [(24, 1), (24, 8), (24, 10)] {
+        for release in [(24, 11), (24, 12), (25, 7), (25, 10), (25, 12), (26, 8)] {
+            let xml = render_replication_profile("railway", Some(release));
+            assert!(xml.contains(&format!(
+                "{active_only}        </default>\n        <railway_replicated>"
+            )));
+            assert!(!xml.contains("distributed_ddl_task_timeout"));
+        }
+        // From 24.1 to 24.10 the mode leaves `ON CLUSTER` out, and on 25.8 and
+        // 25.9 `ON CLUSTER` finds no host up: a bounded wait too.
+        for release in [(24, 1), (24, 8), (24, 10), (25, 8), (25, 9)] {
             let xml = render_replication_profile("railway", Some(release));
             assert!(xml.contains(&format!(
                 "{active_only}            <distributed_ddl_task_timeout>30</distributed_ddl_task_timeout>\n        \
