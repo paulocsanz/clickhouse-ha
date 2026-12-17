@@ -169,7 +169,8 @@ What turning replication on does to a server that has data, with no query from y
   wrapper keeps a record on the volume (`railway-conversions-pending`) and, at the next start, attaches what was
   left, with `/health` at 503 until every row is back.
 - Tables of other engines (`Log`, `Join`, ...) cannot replicate: each replica has the table, only the first one
-  has the rows.
+  has the rows, and a later write stays on the replica that took it. The log of each replica names them once
+  (`these tables have no replicated engine (...)`).
 - What a `CREATE TABLE` in a replicated database does, for `CLICKHOUSE_USER` (the settings are in that user's
   profile; another user has the server's defaults):
 
@@ -183,9 +184,23 @@ What turning replication on does to a server that has data, with no query from y
 - The macro `cluster` is declared from 24.9, for paths like `/clickhouse/tables/{cluster}/{shard}/{table}`:
   `all_replicas` up to 25.11, the name of `CLICKHOUSE_DB` from 25.12 (not declared there without that variable).
   Its value changes with the release, so it is not declared up to 24.8, where a path is stored as written.
-- A database created later with plain `CREATE DATABASE` is not replicated: it lives on the replica it was created
-  on. Create it as `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other
-  replicas pick it up within seconds.
+- A database created later with plain `CREATE DATABASE` starts on the replica that got the statement: upstream has
+  no setting that makes it replicated. From 25.8 the wrapper converts it where it stands, on whichever replica it
+  is, with no restart: the database is detached, its files are rewritten as at a start, it is attached again and
+  registered, and the other replicas create it and fetch its rows.
+  - It waits until two looks, 15 seconds apart, find the database unchanged (no table created, no part written, no
+    merge running), so that a script still filling it is not interrupted.
+  - It takes about five seconds. For a moment of them the database is not there, and until the end its tables are
+    read-only. Nothing is dropped.
+  - Its tables that have no replicated form (`Log`, `Join`, ...) are named in the log like those of the first
+    conversion: their rows stay on that replica.
+  - A database with more than 100 parts is not converted while the server runs. On the first replica the next
+    start converts it; on another replica it stays local, and the log says so.
+  - `default` and the `CLICKHOUSE_DB` database are every replica's from the start and are not touched this way.
+  - Before 25.8: a database with no table, made on the first replica, is dropped and created replicated within 15
+    seconds; one with tables is converted at the first replica's next start; one made on another replica stays
+    there. `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` in the statement makes it
+    replicated at once on any release.
 - `CREATE`, `ALTER` and `DROP` do not wait for a replica that is down. Upstream answers such a query once every
   replica registered for the database has applied it: with one down, or deleted, that is three minutes and
   `TIMEOUT_EXCEEDED`, for a change that was made all the same. From 24.1 the wrapper sets, in the `default`

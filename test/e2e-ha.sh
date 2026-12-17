@@ -257,6 +257,26 @@ refuses() { # refuses <container> <sql> <text>: the server answers the statement
 # its own instead, and the image sets that. Up to 24.8 the path written is the
 # table's path. The macro `cluster` is declared from 24.9 for the same reason:
 # its value changes at 25.12 and must not reach a stored path.
+# From 25.8 the server registers a database in Keeper by a statement, so the
+# wrapper can make one created after the cluster a replicated one while the
+# server runs. Before, only a start does.
+converts_in_place() { # converts_in_place <container>
+	[ "$(release "$1")" -ge 2508 ]
+}
+
+# logs_name_local_table <table> <replica>...: each one said the table cannot replicate.
+logs_name_local_table() {
+	local table=$1 s
+	shift
+	for s in "$@"; do
+		grep -q "these tables have no replicated engine (.*$table" <<<"$(docker logs "$s" 2>&1)" || return 1
+	done
+}
+
+database_is() { # database_is <container> <database> <engine>
+	[ "$(query "$1" "SELECT engine FROM system.databases WHERE name = '$2'")" = "$3" ]
+}
+
 replaces_written_paths() { # replaces_written_paths <container>
 	[ "$(release "$1")" -ge 2409 ]
 }
@@ -381,6 +401,7 @@ check "and of the ReplacingMergeTree table" eventually 30 count_is "$S2" app.lat
 check "and of the table in the default database" eventually 30 count_is "$S2" default.d 2
 is "the view answers on it" "$(query "$S2" "SELECT c FROM app.total")" "100000"
 is "a Log table keeps its rows on the first node only" "$(query "$S2" "SELECT count() FROM app.local_only")" "0"
+check "and the log of each replica names it" eventually 30 logs_name_local_table local_only "$S1" "$S2"
 check "the user of the first replica logs in on it" reads_as "$S2" analyst analyst-pass-1
 query "$S2" "CREATE USER loader IDENTIFIED BY 'loader-pass-1'"
 query "$S2" "GRANT reader TO loader"
@@ -780,6 +801,39 @@ if database_cluster_resolves "$S1"; then
 	is "and through the database's own cluster" "$(replicas_of "$S1" app)" "id-$S1,id-$S2"
 fi
 check "the join-only node ends with a certificate the first signed" eventually 150 served_verifies "$S1" ca.crt "$S2" 8443
+
+echo "== a database made after the cluster"
+# What a migration does on a server that used to be alone: a database, its
+# tables and a first row, all plain. Upstream makes them on the replica that
+# got the statements and has no setting that makes them anything else.
+S1_STARTED=$(started_at "$S1")
+query "$S1" "CREATE DATABASE made_empty"
+if converts_in_place "$S1"; then
+	query "$S1" "CREATE DATABASE made_later"
+	query "$S1" "CREATE TABLE made_later.t (id UInt64) ENGINE = MergeTree ORDER BY id"
+	query "$S1" "INSERT INTO made_later.t SELECT number FROM numbers(1000)"
+	query "$S1" "CREATE TABLE made_later.notes (x UInt8) ENGINE = Log"
+	query "$S1" "INSERT INTO made_later.notes VALUES (1)"
+	query "$S2" "CREATE DATABASE made_on_other"
+	query "$S2" "CREATE TABLE made_on_other.t (id UInt64) ENGINE = ReplacingMergeTree ORDER BY id"
+	query "$S2" "INSERT INTO made_on_other.t SELECT number FROM numbers(10)"
+	check "one made on the first replica reaches the other, with its rows" eventually 120 count_is "$S2" made_later.t 1000
+	is "its table has the replicated engine" "$(engine_of "$S1" made_later t)" "ReplicatedMergeTree"
+	is "and kept its rows where it was made" "$(query "$S1" "SELECT count() FROM made_later.t")" "1000"
+	check "one made on the other replica reaches the first" eventually 120 count_is "$S1" made_on_other.t 10
+	check "one with no table yet is replicated as well" eventually 60 database_is "$S2" made_empty Replicated
+	query "$S2" "INSERT INTO made_later.t SELECT number + 1000 FROM numbers(5)"
+	check "a row written on the other replica comes back" eventually 30 count_is "$S1" made_later.t 1005
+	is "no table is left read-only" "$(for s in "$S1" "$S2"; do query "$s" "SELECT countIf(is_readonly) FROM system.replicas"; done | paste -sd, -)" "0,0"
+	is "nothing is left on record" \
+		"$(for s in "$S1" "$S2"; do docker exec "$s" sh -c 'cat /var/lib/clickhouse/railway-in-place-pending /var/lib/clickhouse/railway-conversions-pending 2>/dev/null | wc -l'; done | tr -d ' ' | paste -sd, -)" "0,0"
+	[ "$(($(started_at "$S1") - S1_STARTED))" -le 2 ] &&
+		pass "the server was not restarted for it" || fail "the server was not restarted for it"
+	check "the log names the table that cannot replicate" eventually 30 logs_name_local_table notes "$S1"
+	is "both replicas are healthy" "$(for s in "$S1" "$S2"; do http_status "$s" http://127.0.0.1:8080/health; done | paste -sd, -)" "200,200"
+else
+	check "before 25.8 one with no table yet, made on the first replica, is replicated" eventually 60 database_is "$S2" made_empty Replicated
+fi
 
 echo "== the server is killed while it converts a table with many parts"
 docker ps -aq --filter "label=$LABEL" --filter "name=$PREFIX-s" | xargs -r docker rm -f >/dev/null
