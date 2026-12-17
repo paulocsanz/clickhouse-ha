@@ -220,6 +220,7 @@ fn render_replication(replication: &ReplicationConfig, cluster_macro: Option<&st
          \x20       <shard>1</shard>\n\
          \x20       <replica>{}</replica>\n\
          {cluster_macro}\
+         {databases}\
          \x20   </macros>\n\
          \x20   <interserver_http_host>{}</interserver_http_host>\n\
          \x20   <interserver_http_credentials>\n\
@@ -228,10 +229,35 @@ fn render_replication(replication: &ReplicationConfig, cluster_macro: Option<&st
          \x20   </interserver_http_credentials>\n",
         escape(&replication.replica),
         escape(&replication.interserver_host),
-        escape(&replication.interserver_password)
+        escape(&replication.interserver_password),
+        databases = render_replicated_databases(replication.database.as_deref()),
     ));
     xml.push_str(&crate::access::render_user_directories());
     xml
+}
+
+/// Two macros that Railway's build of the server reads (engine/make-patch.py):
+/// with them, a plain `CREATE DATABASE` makes the database `Replicated` under
+/// that path, on every replica of that cluster in the statement itself, and
+/// `DROP DATABASE` of a replicated database runs on every replica too. The
+/// official server does nothing with them. They are macros because the server
+/// takes any macro and, from 25.x, does not start on a configuration element
+/// it does not know.
+///
+/// The cluster is the one of the configured database (`CLICKHOUSE_DB`), on
+/// every release: a statement run on a cluster only needs each replica to
+/// find itself in the list, which holds from 23.3. A replica has that cluster
+/// once it has the database, so nothing here acts while it is joining. Not
+/// declared without a `CLICKHOUSE_DB`, or with one the reconciler leaves
+/// alone.
+fn render_replicated_databases(database: Option<&str>) -> String {
+    match database {
+        Some(database) if crate::replication::is_plain_name(database) => format!(
+            "        <railway_databases_path>{KEEPER_DATABASES}</railway_databases_path>\n\
+             \x20       <railway_databases_cluster>{database}</railway_databases_cluster>\n"
+        ),
+        _ => String::new(),
+    }
 }
 
 /// What lets a query on one replica run on the others.
@@ -873,6 +899,17 @@ mod tests {
         assert_eq!(named(Some((26, 11)), Some("railway")).as_deref(), Some("railway"));
         assert_eq!(named(Some((26, 11)), None), None);
         assert_eq!(named(None, Some("railway")), None);
+    }
+
+    #[test]
+    fn the_server_is_told_where_a_database_made_later_goes() {
+        assert_eq!(
+            render_replicated_databases(Some("railway")),
+            "        <railway_databases_path>/clickhouse/databases</railway_databases_path>\n        \
+             <railway_databases_cluster>railway</railway_databases_cluster>\n"
+        );
+        assert_eq!(render_replicated_databases(None), "");
+        assert_eq!(render_replicated_databases(Some("my-db")), "");
     }
 
     #[test]
