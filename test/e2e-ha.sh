@@ -759,6 +759,25 @@ one_query_reaches "one query still answers one row for each of the three" 30 "$S
 S2_LOG=$(docker logs "$S2" 2>&1)
 is "the edge's probes leave no error in a replica's log" "$(grep -c 'Broken pipe' <<<"$S2_LOG" || true)" "0"
 
+echo "== a replica comes back with an empty volume"
+# A volume that was wiped or replaced: the same service, so the same name in
+# Keeper, where its databases and tables are still registered for the volume
+# it lost. Upstream refuses to join over them, for good.
+docker rm -f "$S3" >/dev/null
+docker volume rm "$S3" >/dev/null
+member "$S3"
+check "/health answers 200" wait_healthy "$S3" 180
+check "it has every row again" eventually 60 count_is "$S3" app.events 100015
+grep -q 'the volume was replaced' <<<"$(docker logs "$S3" 2>&1)" &&
+	pass "its log says what it dropped, and why" || fail "its log says what it dropped, and why"
+is "Keeper lists it once" "$(query "$S1" "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/databases/app/replicas'")" "3"
+is "none of its tables is read-only" "$(query "$S3" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
+query "$S3" "INSERT INTO app.events SELECT number + 4000000, 'new-volume' FROM numbers(2)"
+check "a write on it reaches the others" eventually 30 count_is "$S1" app.events 100017
+query "$S1" "ALTER TABLE app.events DELETE WHERE v = 'new-volume' SETTINGS mutations_sync = 2" >/dev/null
+check "and a delete on another reaches it" eventually 30 count_is "$S3" app.events 100015
+one_query_reaches "one query answers one row for each of the three again" 30 "$S1" "id-$S1,id-$S2,id-$S3"
+
 echo "== a replica that starts while the first is down"
 S4="$PREFIX-s4"
 docker stop -t 60 "$S1" >/dev/null
