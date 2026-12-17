@@ -126,6 +126,11 @@ else
 	[ "$(query "$A" "$PASSWORD" "EXISTS DATABASE app")" = "1" ] && pass "CLICKHOUSE_DB is created" || fail "CLICKHOUSE_DB is created"
 fi
 query "$A" "$PASSWORD" "CREATE TABLE app.t (id UInt64) ENGINE = MergeTree ORDER BY id"
+# Railway's server makes a database replicated only where the configuration names a cluster for it.
+query "$A" "$PASSWORD" "CREATE DATABASE made_later"
+[ "$(query "$A" "$PASSWORD" "SELECT engine FROM system.databases WHERE name = 'made_later'")" = "Atomic" ] &&
+	pass "a database made later is Atomic, as on the official server" || fail "a database made later is Atomic, as on the official server"
+query "$A" "$PASSWORD" "DROP DATABASE made_later" && pass "and is dropped" || fail "and is dropped"
 query "$A" "$PASSWORD" "INSERT INTO app.t SELECT number FROM numbers(1000)"
 query "$A" "$PASSWORD" "CREATE USER reader IDENTIFIED BY 'reader-pass-1'" &&
 	query "$A" "$PASSWORD" "GRANT SELECT ON app.* TO reader" &&
