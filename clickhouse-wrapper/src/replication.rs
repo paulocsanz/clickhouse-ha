@@ -27,7 +27,9 @@
 //!   does this: an empty replica that boots first must not claim a database
 //!   the root is about to register with its tables.
 //! - A database Keeper knows and this node lacks is created here; its tables
-//!   and their rows follow from the other replicas.
+//!   and their rows follow from the other replicas. Not one this node had
+//!   and dropped (`dropped_here`), and one it never had only once a replica
+//!   that is up has held it for a while (`not_yet`).
 //!
 //! The server does not resume a table conversion it is stopped in the middle
 //! of; `conversion.rs` records the tables flagged here and finishes them.
@@ -48,11 +50,11 @@ use crate::conversion::{self, CONVERT_FLAG};
 use crate::registration;
 use crate::server_config::KEEPER_DATABASES;
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
@@ -520,6 +522,111 @@ pub fn plan(
     actions
 }
 
+/// The record, on the volume, of the replicated databases this replica has
+/// had: a line each, the name and the id Keeper gave the database's node when
+/// it was made there (`czxid`).
+const HELD_FILE: &str = "railway-databases-held";
+
+fn read_held(path: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(name, id)| (name.to_string(), id.to_string()))
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// The databases Keeper knows that were dropped on this replica; `held` is
+/// brought up to date with what the replica has now.
+///
+/// A database Keeper knows and this replica lacks is created here (`plan`):
+/// that is how a replica joins. It is also what a database looks like after
+/// `DROP DATABASE` ran here while another replica still has it, because that
+/// one is stopped or runs the same statement a moment later. Created again,
+/// the database would be back on every replica within a pass, with its
+/// tables. So a replica records the databases it has, and does not create
+/// again one it had: the same name under the same id in Keeper. A database
+/// dropped everywhere and made again has a new id, and is created.
+///
+/// `in_keeper` gives each database's id. The configured database (`wanted`)
+/// is never left out: a replica is not ready without it.
+pub fn dropped_here(
+    local: &[LocalDatabase],
+    in_keeper: &BTreeMap<String, String>,
+    held: &mut BTreeMap<String, String>,
+    wanted: Option<&str>,
+) -> BTreeSet<String> {
+    let mut dropped = BTreeSet::new();
+    for (name, id) in in_keeper {
+        match local.iter().find(|d| &d.name == name) {
+            Some(database) if database.engine == "Replicated" => {
+                held.insert(name.clone(), id.clone());
+            }
+            Some(_) => {}
+            None if held.get(name) == Some(id) && wanted != Some(name.as_str()) => {
+                dropped.insert(name.clone());
+            }
+            None => {}
+        }
+    }
+    held.retain(|name, _| in_keeper.contains_key(name));
+    dropped
+}
+
+/// A database Keeper lists and this replica lacks: its id in Keeper, and the
+/// replicas that hold it and are up.
+pub type Lacking = BTreeMap<String, (String, BTreeSet<String>)>;
+
+/// For each database of the last `Lacking`: its id, and since when each
+/// replica has been found holding it, up, at every pass.
+pub type Held = BTreeMap<String, (String, BTreeMap<String, Instant>)>;
+
+/// How long a replica must have held a database, up, before a replica that
+/// never had it creates it. Longer than a Keeper session lives without its
+/// server (30 s, the server's default): a replica that died still counts as
+/// up for that long, and so does one that was stopped when its server did
+/// not close the session on its way out (seen on 25.8).
+pub const HELD_FOR: Duration = Duration::from_secs(40);
+
+/// The databases of `lacking` that are not created on this pass, which runs
+/// at `now`. `held` is what the passes before found, and is brought up to
+/// date.
+///
+/// A replica that has just dropped a database sees, for a moment, what a
+/// replica that never had it sees: Keeper lists it, for the replicas that run
+/// the same `DROP` a moment later, or for one that is stopped and drops it
+/// when it is back. The record (`dropped_here`) tells the two apart only when
+/// the database lived long enough to get into it, which is a pass. So a
+/// database this replica has no record of is created here once some replica
+/// has held it, up, for `HELD_FOR` without a break: a `DROP` on its way
+/// through the cluster is over long before, and a database that only a
+/// stopped replica holds has nothing to copy from until that one is back,
+/// when it runs the `DROP` it missed. Time, not passes: they come two seconds
+/// apart while this replica is behind, as it is right after a `DROP`.
+pub fn not_yet(lacking: &Lacking, held: &mut Held, now: Instant) -> BTreeSet<String> {
+    let mut waiting = BTreeSet::new();
+    let mut found = Held::new();
+    for (name, (id, up)) in lacking {
+        let before = held.get(name).filter(|(was, _)| was == id).map(|(_, since)| since);
+        let since: BTreeMap<String, Instant> = up
+            .iter()
+            .map(|replica| {
+                let first = before.and_then(|since| since.get(replica)).copied().unwrap_or(now);
+                (replica.clone(), first)
+            })
+            .collect();
+        if !since.values().any(|first| now.duration_since(*first) >= HELD_FOR) {
+            waiting.insert(name.clone());
+        }
+        found.insert(name.clone(), (id.clone(), since));
+    }
+    *held = found;
+    waiting
+}
+
 /// Whether this node has as many tables in every database Keeper knows as
 /// Keeper lists for it. A replica that starts empty gets a database first and
 /// its tables a moment later: in between, a query for any of them fails with
@@ -671,6 +778,14 @@ pub struct Reconciler {
     client: Client,
     state: Arc<ReplicationState>,
     by_hand: Option<ByHand>,
+    data_dir: PathBuf,
+    /// The dropped databases the log has already named.
+    named_as_dropped: Mutex<BTreeSet<String>>,
+    /// The databases this replica lacked at the last pass, and who has held
+    /// them since when (`not_yet`).
+    lacking: Mutex<Held>,
+    /// The ones only replicas that are down hold, which the log has named.
+    named_as_unheld: Mutex<BTreeSet<String>>,
 }
 
 impl Reconciler {
@@ -680,12 +795,17 @@ impl Reconciler {
         http_port: u16,
         state: Arc<ReplicationState>,
         by_hand: Option<ByHand>,
+        data_dir: PathBuf,
     ) -> Self {
         Self {
             client: Client::new(http_port, &config.user, &config.password),
             config,
             state,
             by_hand,
+            data_dir,
+            named_as_dropped: Mutex::new(BTreeSet::new()),
+            lacking: Mutex::new(Held::new()),
+            named_as_unheld: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -766,6 +886,86 @@ impl Reconciler {
             }
         }
         Ok(registered)
+    }
+
+    /// The replicas registered in Keeper for `database` that are up: each
+    /// holds an ephemeral node, `active`, for as long as its session lives.
+    async fn holders_up(&self, database: &str) -> Result<BTreeSet<String>> {
+        let replicas = format!("{KEEPER_DATABASES}/{database}/replicas");
+        let mut up = BTreeSet::new();
+        for replica in self.keeper_children(&replicas).await? {
+            let path = format!("{replicas}/{}", replica.replace('\\', "\\\\").replace('\'', "\\'"));
+            if self.keeper_children(&path).await?.contains("active") {
+                up.insert(replica);
+            }
+        }
+        Ok(up)
+    }
+
+    /// The databases of `in_keeper` that this pass does not create here: the
+    /// ones dropped on this replica (`dropped_here`) and the ones it never
+    /// had that it does not join yet (`not_yet`). Keeps the record on the
+    /// volume.
+    async fn left_out(&self, local: &[LocalDatabase], in_keeper: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let mut ids = BTreeMap::new();
+        if !in_keeper.is_empty() {
+            let body = self
+                .query(&format!(
+                    "SELECT name, czxid FROM system.zookeeper WHERE path = '{KEEPER_DATABASES}' FORMAT TSV"
+                ))
+                .await?;
+            ids = body
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .filter(|(name, _)| in_keeper.contains(*name) && is_plain_name(name))
+                .map(|(name, id)| (name.to_string(), id.to_string()))
+                .collect();
+        }
+        let path = self.data_dir.join(HELD_FILE);
+        // No record yet: a replica that is joining, which creates every
+        // database Keeper lists at once.
+        let joining = !path.exists();
+        let before = read_held(&path)?;
+        let mut held = before.clone();
+        let dropped = dropped_here(local, &ids, &mut held, self.config.database.as_deref());
+        if held != before {
+            let lines: String = held.iter().map(|(name, id)| format!("{name}\t{id}\n")).collect();
+            replace_file(&path, &lines)?;
+        }
+        {
+            let mut named = self.named_as_dropped.lock().unwrap();
+            for database in dropped.difference(&named.clone()) {
+                info!(
+                    database,
+                    "dropped on this replica while Keeper still lists it for another: not created here again"
+                );
+            }
+            *named = dropped.clone();
+        }
+
+        let mut lacking = Lacking::new();
+        if !joining {
+            for (name, id) in &ids {
+                let here = local.iter().any(|d| &d.name == name);
+                if here || dropped.contains(name) || self.config.database.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
+                // Gone from Keeper between two questions: nobody holds it.
+                let up = self.holders_up(name).await.unwrap_or_default();
+                lacking.insert(name.clone(), (id.clone(), up));
+            }
+        }
+        let waiting = not_yet(&lacking, &mut self.lacking.lock().unwrap(), Instant::now());
+        let unheld: BTreeSet<String> = waiting.iter().filter(|name| lacking[*name].1.is_empty()).cloned().collect();
+        let mut named = self.named_as_unheld.lock().unwrap();
+        for database in unheld.difference(&named.clone()) {
+            info!(
+                database,
+                "Keeper lists it only for replicas that are down: not created here until one is up"
+            );
+        }
+        *named = unheld;
+        Ok(dropped.union(&waiting).cloned().collect())
     }
 
     /// How many tables Keeper lists for each replicated database it knows.
@@ -942,7 +1142,10 @@ impl Reconciler {
             return Ok(());
         }
         let local = self.local_databases().await?;
-        let in_keeper = self.databases_in_keeper().await?;
+        let mut in_keeper = self.databases_in_keeper().await?;
+        for database in self.left_out(&local, &in_keeper).await? {
+            in_keeper.remove(&database);
+        }
         let actions = plan(
             &local,
             &in_keeper,
@@ -1387,6 +1590,146 @@ mod tests {
         let known = keeper(&["default", "railway"]);
         assert!(plan(&local, &known, Some("railway"), false).is_empty());
         assert!(plan(&local, &known, Some("railway"), true).is_empty());
+    }
+
+    fn ids(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(name, id)| (name.to_string(), id.to_string())).collect()
+    }
+
+    #[test]
+    fn a_database_dropped_here_is_not_created_again() {
+        let mut held = BTreeMap::new();
+        let known = ids(&[("app", "7"), ("extra", "9")]);
+        let with_both = [db("app", "Replicated", 2), db("extra", "Replicated", 1)];
+        assert!(dropped_here(&with_both, &known, &mut held, Some("app")).is_empty());
+        assert_eq!(held, known);
+
+        // Dropped here, still registered for a replica that is stopped.
+        let without = [db("app", "Replicated", 2)];
+        assert_eq!(dropped_here(&without, &known, &mut held, Some("app")), keeper(&["extra"]));
+        assert_eq!(held, known);
+
+        // Dropped everywhere and made again on another replica: a new id.
+        let made_again = ids(&[("app", "7"), ("extra", "12")]);
+        assert!(dropped_here(&without, &made_again, &mut held, Some("app")).is_empty());
+    }
+
+    #[test]
+    fn a_replica_that_never_had_a_database_creates_it() {
+        let mut held = BTreeMap::new();
+        let known = ids(&[("app", "7"), ("extra", "9")]);
+        assert!(dropped_here(&[], &known, &mut held, Some("app")).is_empty());
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_configured_database_is_always_created() {
+        let mut held = ids(&[("app", "7")]);
+        assert!(dropped_here(&[], &ids(&[("app", "7")]), &mut held, Some("app")).is_empty());
+        assert_eq!(dropped_here(&[], &ids(&[("app", "7")]), &mut held, None), keeper(&["app"]));
+    }
+
+    #[test]
+    fn the_record_forgets_a_database_keeper_no_longer_lists() {
+        let mut held = ids(&[("app", "7"), ("gone", "9")]);
+        dropped_here(&[db("app", "Replicated", 0)], &ids(&[("app", "7")]), &mut held, Some("app"));
+        assert_eq!(held, ids(&[("app", "7")]));
+    }
+
+    fn lacking(entries: &[(&str, &str, &[&str])]) -> Lacking {
+        entries
+            .iter()
+            .map(|(name, id, up)| (name.to_string(), (id.to_string(), keeper(up))))
+            .collect()
+    }
+
+    /// `not_yet` at each of `passes`: the seconds since the first pass, and
+    /// what that pass finds. The answer of each.
+    fn passes(passes: &[(u64, Lacking)]) -> Vec<BTreeSet<String>> {
+        let start = Instant::now();
+        let mut held = Held::new();
+        passes
+            .iter()
+            .map(|(seconds, found)| not_yet(found, &mut held, start + Duration::from_secs(*seconds)))
+            .collect()
+    }
+
+    #[test]
+    fn a_database_never_had_is_created_once_a_replica_has_held_it_long_enough() {
+        let extra = lacking(&[("extra", "9", &["1|a", "1|b"])]);
+        let answers = passes(&[(0, extra.clone()), (15, extra.clone()), (30, extra.clone()), (45, extra.clone())]);
+        assert_eq!(answers, [keeper(&["extra"]), keeper(&["extra"]), keeper(&["extra"]), keeper(&[])]);
+    }
+
+    #[test]
+    fn passes_in_a_row_do_not_stand_for_time() {
+        // Two seconds apart, as they come while the replica is behind.
+        let extra = lacking(&[("extra", "9", &["1|b"])]);
+        let answers = passes(&[(0, extra.clone()), (2, extra.clone()), (4, extra.clone()), (6, extra.clone())]);
+        assert!(answers.iter().all(|waiting| waiting == &keeper(&["extra"])));
+    }
+
+    #[test]
+    fn a_drop_on_its_way_through_the_cluster_is_not_undone() {
+        // Dropped here, not yet on the two others; then on one of them; then
+        // Keeper no longer lists it, and nothing was created.
+        let answers = passes(&[
+            (0, lacking(&[("quick", "9", &["1|b", "1|c"])])),
+            (15, lacking(&[("quick", "9", &["1|c"])])),
+            (30, Lacking::new()),
+        ]);
+        assert_eq!(answers, [keeper(&["quick"]), keeper(&["quick"]), keeper(&[])]);
+    }
+
+    #[test]
+    fn a_replica_that_holds_it_later_does_not_start_the_wait_again() {
+        // The second replica picks the database up from the first; the third
+        // goes by the first, which has held it all along.
+        let answers = passes(&[
+            (0, lacking(&[("extra", "9", &["1|a"])])),
+            (30, lacking(&[("extra", "9", &["1|a", "1|b"])])),
+            (45, lacking(&[("extra", "9", &["1|a", "1|b"])])),
+        ]);
+        assert_eq!(answers, [keeper(&["extra"]), keeper(&["extra"]), keeper(&[])]);
+    }
+
+    #[test]
+    fn a_database_only_a_stopped_replica_holds_is_not_created() {
+        let stopped = lacking(&[("brief", "9", &[])]);
+        // That replica is back at 120 s: it runs the DROP it missed long
+        // before it has been up for the wait.
+        let back = lacking(&[("brief", "9", &["1|c"])]);
+        let answers = passes(&[(0, stopped.clone()), (60, stopped.clone()), (120, back.clone()), (135, back.clone())]);
+        assert!(answers.iter().all(|waiting| waiting == &keeper(&["brief"])));
+    }
+
+    #[test]
+    fn a_replica_that_is_gone_is_not_one_that_holds_it() {
+        // Keeper keeps its session for 30 s, then it no longer counts as up.
+        let dying = lacking(&[("brief", "9", &["1|c"])]);
+        let dead = lacking(&[("brief", "9", &[])]);
+        let answers = passes(&[(0, dying.clone()), (15, dying.clone()), (30, dying.clone()), (45, dead.clone())]);
+        assert!(answers.iter().all(|waiting| waiting == &keeper(&["brief"])));
+    }
+
+    #[test]
+    fn a_replica_that_was_away_starts_its_time_again() {
+        let up = lacking(&[("extra", "9", &["1|a"])]);
+        let down = lacking(&[("extra", "9", &[])]);
+        let answers = passes(&[(0, up.clone()), (30, down), (45, up.clone()), (60, up.clone()), (85, up.clone())]);
+        assert_eq!(answers[3], keeper(&["extra"]));
+        assert_eq!(answers[4], keeper(&[]));
+    }
+
+    #[test]
+    fn a_database_made_again_under_a_new_id_waits_again() {
+        let answers = passes(&[
+            (0, lacking(&[("extra", "9", &["1|a"])])),
+            (30, lacking(&[("extra", "12", &["1|a"])])),
+            (45, lacking(&[("extra", "12", &["1|a"])])),
+            (70, lacking(&[("extra", "12", &["1|a"])])),
+        ]);
+        assert_eq!(answers, [keeper(&["extra"]), keeper(&["extra"]), keeper(&["extra"]), keeper(&[])]);
     }
 
     #[test]
