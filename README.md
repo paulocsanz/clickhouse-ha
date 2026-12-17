@@ -187,7 +187,7 @@ What turning replication on does to a server that has data, with no query from y
 
   | | Railway's build of the server (below) | The official server |
   |---|---|---|
-  | `CREATE DATABASE <name>` | `Replicated`, on every replica when the statement returns | On the replica that got the statement and nowhere else. Write `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other replicas pick it up within 15 seconds; add `ON CLUSTER <CLICKHOUSE_DB>` and they have it when the statement returns |
+  | `CREATE DATABASE <name>` | `Replicated`, on every replica when the statement returns | On the replica that got the statement and nowhere else. Write `ENGINE = Replicated('/clickhouse/databases/<name>', '{shard}', '{replica}')` and the other replicas pick it up within a minute; add `ON CLUSTER <CLICKHOUSE_DB>` and they have it when the statement returns |
   | `DROP DATABASE <name>` | Dropped on every replica when the statement returns | Dropped on that replica only; `ON CLUSTER <CLICKHOUSE_DB>` drops it on every one |
 - `CREATE`, `ALTER` and `DROP` do not wait for a replica that is down. Upstream answers such a query once every
   replica registered for the database has applied it: with one down, or deleted, that is three minutes and
@@ -204,6 +204,17 @@ What turning replication on does to a server that has data, with no query from y
   wrapper sets the 30 seconds too: such a query answers after 30 seconds with an empty status for the replica
   that is down, and that one runs it when it is back. A query of a replicated database reaches those 30 seconds
   only when a replica that is up has not applied the change by then; it gets the same empty status and no error.
+- A dropped database stays dropped, whether one replica dropped its copy or every one did (the table above).
+  Keeper lists a database for as long as one replica has it, a stopped one included, and a replica creates what
+  Keeper lists and it lacks: that is how it joins. So each replica keeps a record on the volume
+  (`railway-databases-held`) of the databases it has, and does not create again one it had; its log says so
+  once. One it has no record of,
+  because it was made on another replica or lived for seconds, it creates once a replica that is up has held it
+  for 40 seconds without a break: a `DROP` on its way through the cluster is over by then, a replica that has
+  just stopped or died no longer counts as up (its Keeper session can outlive it by 30 seconds), and a database
+  only a stopped replica holds is not created. A stopped replica drops its copy when it is back. A replica that
+  starts on an empty volume has no record and creates every database Keeper lists at once.
+  `CLICKHOUSE_DB` itself is always created again: a replica is not ready without it.
 - A replica that comes back with an empty volume (wiped, or replaced by a new one) joins again by itself, the
   first replica included. Keeper still lists its databases and tables under its name, for the volume it lost, and
   upstream refuses to join over them (`REPLICA_ALREADY_EXISTS`), for good. The name is the service id, so those
