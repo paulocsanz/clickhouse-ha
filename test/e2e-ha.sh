@@ -247,6 +247,23 @@ explicit_mergetree_is_refused() { # explicit_mergetree_is_refused <container>
 		table_is_gone "$1" app.plain
 }
 
+# An image built with Railway's server binary (CLICKHOUSE_ENGINE=railway) says so in a file. That
+# server creates the table the official one refuses, with the Replicated engine of the same name.
+ENGINE=$(docker run --rm --entrypoint cat "$IMAGE" /usr/share/clickhouse-wrapper/engine 2>/dev/null || true)
+replicates_plain_engines() { [ "$ENGINE" = railway ]; }
+
+plain_engine_is_refused_when_off() { # plain_engine_is_refused_when_off <container>: the setting that turns the rewrite off, for one query
+	local answer
+	answer=$(docker exec "$1" env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user "$ADMIN" --password "$PASSWORD" \
+		--cloud_mode_engine 0 --query "CREATE TABLE app.plain_off (id UInt64) ENGINE = MergeTree ORDER BY id" 2>&1) && return 1
+	grep -q 'are allowed in a Replicated database' <<<"$answer"
+}
+
+plain_engine_is_made_replicated() { # plain_engine_is_made_replicated <container> <table> <engine with its arguments> <columns>
+	query "$1" "CREATE TABLE IF NOT EXISTS app.$2 ($4) ENGINE = $3 ORDER BY id" >/dev/null 2>&1
+	[ "$(engine_of "$1" app "$2")" = "Replicated${3%%(*}" ]
+}
+
 refuses() { # refuses <container> <sql> <text>: the server answers the statement with an error that carries the text
 	local answer
 	answer=$(query "$1" "$2" 2>&1) && return 1
@@ -361,7 +378,11 @@ grep -q 'may miss their rows' <<<"$conversion_log" &&
 is "the default database is replicated too" "$(query "$S1" "SELECT engine FROM system.databases WHERE name = 'default'")" "Replicated"
 is "no table is read-only" "$(query "$S1" "SELECT countIf(is_readonly) FROM system.replicas")" "0"
 is "the replica is named after the service id" "$(query "$S1" "SELECT DISTINCT replica_name FROM system.replicas")" "id-$S1"
-check "a table that would not replicate is refused" explicit_mergetree_is_refused "$S1"
+if replicates_plain_engines; then
+	check "a table written with a plain MergeTree is created replicated" plain_engine_is_made_replicated "$S1" plain_first MergeTree "id UInt64"
+else
+	check "a table that would not replicate is refused" explicit_mergetree_is_refused "$S1"
+fi
 check "the user made while standalone moves to Keeper" eventually 30 \
 	bash -c "[ \"\$(docker exec $S1 env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD clickhouse-client --host localhost --user $ADMIN --password $PASSWORD --query \"SELECT storage FROM system.users WHERE name = 'analyst'\")\" = replicated ]"
 check "and still reads through its role" reads_as "$S1" analyst analyst-pass-1
@@ -433,7 +454,21 @@ fi
 # Asked until the server answers with the refusal itself: a replicated
 # database asks Keeper first, and a Keeper session lost at that moment is
 # another error. A table that was created is never a pass.
-check "an explicit MergeTree is still refused" eventually 30 explicit_mergetree_is_refused "$S1"
+if replicates_plain_engines; then
+	check "an explicit MergeTree is created as ReplicatedMergeTree" eventually 30 plain_engine_is_made_replicated "$S1" plain_merge MergeTree "id UInt64"
+	written_on_one_read_on_the_other "and its rows reach the other replica" plain_merge
+	check "an engine with arguments keeps them" eventually 30 \
+		plain_engine_is_made_replicated "$S1" plain_replacing "ReplacingMergeTree(id)" "id UInt64"
+	written_on_one_read_on_the_other "and replicates too" plain_replacing
+	query "$S1" "CREATE MATERIALIZED VIEW app.plain_view ENGINE = SummingMergeTree ORDER BY id AS SELECT id FROM app.plain_merge" >/dev/null 2>&1
+	is "the inner table of a materialized view is made replicated too" \
+		"$(query "$S1" "SELECT engine FROM system.tables WHERE database = 'app' AND name = concat('.inner_id.', toString((SELECT uuid FROM system.tables WHERE database = 'app' AND name = 'plain_view')))")" "ReplicatedSummingMergeTree"
+	if [ "$(query "$S1" "SELECT count() FROM system.settings WHERE name = 'cloud_mode_engine'")" = 1 ]; then
+		check "with cloud_mode_engine = 0 the official refusal is back" eventually 30 plain_engine_is_refused_when_off "$S1"
+	fi
+else
+	check "an explicit MergeTree is still refused" eventually 30 explicit_mergetree_is_refused "$S1"
+fi
 if refuses_tables_without_rows_of_their_own "$S1"; then
 	check "and so is a Distributed table" eventually 30 \
 		refuses "$S1" "CREATE TABLE app.over_replicas AS app.written_path ENGINE = Distributed(app, app, written_path, rand())" 'are allowed in a Replicated database'
