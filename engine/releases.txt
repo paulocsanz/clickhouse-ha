@@ -1,0 +1,23 @@
+# The minors published with Railway's build of the server (README, "Railway's build of the server"),
+# and the exact release each one's binary was compiled from. One line per minor:
+#
+#   <minor> <release>
+#
+# .github/workflows/build-and-push.yml reads this file on every run and it is the only place that
+# says which minors carry Railway's build.
+#
+# A minor listed here is built on clickhouse/clickhouse-server:<release> for both architectures, with
+# the binary of ghcr.io/railwayapp-templates/clickhouse-ha-engine:<release> in the amd64 image. It
+# stays on that release until its line changes: the nightly run does not follow upstream's patch
+# releases for it.
+# A minor not listed here is built on clickhouse/clickhouse-server:<minor>, with the official binary,
+# and follows upstream's patch releases.
+#
+# Push the engine image before adding its line: the build of a minor whose engine image is missing
+# fails, and its tags stay where they were.
+24.8 24.8.14.39
+24.12 24.12.6.70
+25.8 25.8.33.6
+25.12 25.12.11.4
+26.3 26.3.78.119
+26.8 26.8.67.13

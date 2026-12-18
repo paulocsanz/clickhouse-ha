@@ -1,0 +1,610 @@
+name: Build and Push Docker Images
+
+on:
+  # Run daily at midnight UTC. Upstream publishes its patch releases under the
+  # same clickhouse/clickhouse-server:<minor> tag, so a minor only receives
+  # them if its image is rebuilt on the new base. The plan job compares what
+  # is published with what a build would be made of, so a night where nothing
+  # moved builds nothing and no tag gets a new digest.
+  schedule:
+    - cron: '0 0 * * *'
+  # Allow manual trigger
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Bypass the content gate and rebuild+push every minor"
+        type: boolean
+        default: false
+      allow_official_over_railway:
+        description: "Let a minor published with Railway's server build go back to the official server (its line was removed from engine/releases.txt on purpose)"
+        type: boolean
+        default: false
+  # Build on push to main
+  push:
+    branches:
+      - main
+    paths:
+      - 'clickhouse-wrapper/**'
+      - 'common/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'engine/releases.txt'
+      - '.github/workflows/build-and-push.yml'
+  # A pull request that changes this workflow or the list of Railway minors
+  # rehearses it: the same jobs on REHEARSAL_MINORS, published under another
+  # image name (see IMAGE). No tag a customer pulls is read or moved.
+  pull_request:
+    paths:
+      - 'engine/releases.txt'
+      - '.github/workflows/build-and-push.yml'
+
+# One run at a time, and a running one is never cancelled: two runs pushing the
+# same <minor> tags must not interleave, and a run cut short would leave some
+# minors on the new commit and the rest on the old one. A run that waits behind
+# another plans against what that one published. GitHub keeps a single waiting
+# run per group: a newer one replaces it, which is fine, the newest commit wins.
+# A rehearsal has a group per pull request, so it never takes the place of a
+# publishing run that waits, and a newer push to the pull request cancels it.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('build-and-push-rehearsal-{0}', github.ref) || 'build-and-push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  # ghcr.io/railwayapp-templates/clickhouse-ha: the image customers pull. A
+  # rehearsal (a pull request) publishes under ...-rehearsal instead.
+  IMAGE: ghcr.io/${{ github.repository }}${{ github.event_name == 'pull_request' && '-rehearsal' || '' }}
+  # Holds Railway's build of the server at /clickhouse, one tag per release.
+  # Compiled and pushed by hand (engine/build-release.sh: hours, tens of GB):
+  # this workflow only reads it.
+  ENGINE_IMAGE: ghcr.io/${{ github.repository }}-engine
+  # The wrapper binary, built once per architecture and run, then copied into
+  # every minor (the Rust stage of the Dockerfile does not depend on the
+  # ClickHouse version).
+  RUST_BINARIES_IMAGE: ghcr.io/${{ github.repository }}/clickhouse-rust-binaries
+  UPSTREAM_REPOSITORY: clickhouse/clickhouse-server
+  # Every minor that has a tag, as ranges within one major. A minor is added
+  # here once both suites pass on it (README, "Upstream versions"): nothing
+  # is discovered from upstream, so a release nobody tested is never published.
+  SUPPORTED_MINORS: "23.3-23.12 24.1-24.12 25.1-25.12 26.1-26.11"
+  # minor -> exact release, for the minors that carry Railway's server build.
+  ENGINE_RELEASES_FILE: engine/releases.txt
+  # What a rehearsal builds: a minor that follows upstream and one listed in
+  # engine/releases.txt, so both ways of building an image run.
+  REHEARSAL_MINORS: "26.10 26.8"
+
+# Jobs get a read-only token unless they ask for more.
+permissions:
+  contents: read
+
+jobs:
+  # Which minors to build, and on what. For every supported minor:
+  #   - the base tag and the server binary come from SUPPORTED_MINORS and
+  #     engine/releases.txt, never from the registry. A minor listed in that
+  #     file is built on the exact release its engine image was compiled from,
+  #     so no run can move it to another patch release or put the official
+  #     binary back on it;
+  #   - a content key says whether a build would differ from what is
+  #     published: the repo code that reaches the image, the upstream base
+  #     image, and for a Railway minor its release and its engine image. The
+  #     key is written on the published image (an annotation of its index);
+  #     an equal key means the minor is skipped and its digest stays put.
+  # A problem with the list of minors or with engine/releases.txt ends the run
+  # before anything is built. A base or engine image that cannot be read does
+  # not: that minor is built anyway and its own build says what is wrong.
+  plan:
+    # A pull request from a fork has a read-only token: it cannot rehearse.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      count: ${{ steps.plan.outputs.count }}
+      sha7: ${{ steps.plan.outputs.sha7 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Plan the builds
+        id: plan
+        env:
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+          ALLOW_OFFICIAL_OVER_RAILWAY: ${{ github.event.inputs.allow_official_over_railway || 'false' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$*" >&2; exit 1; }
+
+          # The tags this workflow moves are the ones customers pull. A manual
+          # run from another branch would publish code that is not on main.
+          # A pull request is a rehearsal, and only under the rehearsal name.
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            REHEARSAL=true
+            [[ "$IMAGE" == *-rehearsal ]] || die "a pull request must publish under a rehearsal name, not $IMAGE"
+          else
+            REHEARSAL=false
+            [[ "$IMAGE" != *-rehearsal ]] || die "only a pull request publishes under a rehearsal name ($IMAGE)"
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              die "run this workflow from main, not from $GITHUB_REF: it publishes the tags customers pull"
+            fi
+          fi
+
+          SHA7=$(printf '%s' "$GITHUB_SHA" | cut -c1-7)
+
+          # ---- The supported minors -------------------------------------
+          MINORS=()
+          for range in $SUPPORTED_MINORS; do
+            first=${range%-*}
+            last=${range#*-}
+            if ! [[ "$first" =~ ^[0-9]+\.[0-9]+$ && "$last" =~ ^[0-9]+\.[0-9]+$ && "${first%.*}" == "${last%.*}" ]]; then
+              die "SUPPORTED_MINORS: cannot read '$range' (want <major>.<first>-<major>.<last>)"
+            fi
+            if [ "${first#*.}" -gt "${last#*.}" ]; then
+              die "SUPPORTED_MINORS: '$range' is empty"
+            fi
+            for n in $(seq "${first#*.}" "${last#*.}"); do
+              MINORS+=("${first%.*}.$n")
+            done
+          done
+          if [ "${#MINORS[@]}" -eq 0 ]; then
+            die "SUPPORTED_MINORS names no minor"
+          fi
+
+          # ---- The minors that carry Railway's server build -------------
+          # A line this cannot read ends the run: skipping it would build
+          # that minor with the official binary.
+          if [ ! -f "$ENGINE_RELEASES_FILE" ]; then
+            die "$ENGINE_RELEASES_FILE is missing: without it every minor would be built with the official binary"
+          fi
+          declare -A ENGINE_RELEASE=()
+          while IFS= read -r line || [ -n "$line" ]; do
+            read -r minor release extra <<<"${line%%#*}" || true
+            if [ -z "$minor" ]; then
+              continue
+            fi
+            if ! [[ -z "$extra" && "$minor" =~ ^[0-9]+\.[0-9]+$ && "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$release" == "$minor".* ]]; then
+              die "$ENGINE_RELEASES_FILE: cannot read the line '$line' (want '<minor> <release of that minor>', as in '26.8 26.8.67.13')"
+            fi
+            if [ -n "${ENGINE_RELEASE[$minor]:-}" ]; then
+              die "$ENGINE_RELEASES_FILE: $minor is listed twice"
+            fi
+            case " ${MINORS[*]} " in
+              *" $minor "*) ;;
+              *) die "$ENGINE_RELEASES_FILE: $minor is not in SUPPORTED_MINORS" ;;
+            esac
+            ENGINE_RELEASE[$minor]=$release
+          done < "$ENGINE_RELEASES_FILE"
+
+          # A rehearsal builds a few of them, once the file was read against
+          # the whole list.
+          if [ "$REHEARSAL" = "true" ]; then
+            for minor in $REHEARSAL_MINORS; do
+              case " ${MINORS[*]} " in
+                *" $minor "*) ;;
+                *) die "REHEARSAL_MINORS: $minor is not in SUPPORTED_MINORS" ;;
+              esac
+            done
+            read -r -a MINORS <<<"$REHEARSAL_MINORS"
+          fi
+
+          # ---- Registry reads ---------------------------------------------
+          ACCEPT=(
+            -H "Accept: application/vnd.oci.image.index.v1+json"
+            -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json"
+            -H "Accept: application/vnd.oci.image.manifest.v1+json"
+            -H "Accept: application/vnd.docker.distribution.manifest.v2+json"
+          )
+          RETRY=(--retry 5 --retry-all-errors --retry-delay 5)
+
+          # Docker Hub through the Registry v2 API, with HEAD requests: they
+          # return the digest and do not count against the pull limit.
+          HUB_TOKEN=$(curl -fsSL "${RETRY[@]}" \
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${UPSTREAM_REPOSITORY}:pull" \
+            | jq -r .token)
+          if [ -z "$HUB_TOKEN" ] || [ "$HUB_TOKEN" = "null" ]; then
+            die "no Docker Hub token"
+          fi
+          # Prints the digest of the upstream image (the index of every
+          # platform); fails when it cannot be read.
+          upstream_digest() { # $1 = tag
+            local code
+            code=$(curl -sS "${RETRY[@]}" -I -o "$RUNNER_TEMP/upstream-headers" -w '%{http_code}' \
+              -H "Authorization: Bearer $HUB_TOKEN" "${ACCEPT[@]}" \
+              "https://registry-1.docker.io/v2/${UPSTREAM_REPOSITORY}/manifests/$1") || return 1
+            if [ "$code" != "200" ]; then
+              echo "${UPSTREAM_REPOSITORY}:$1 answered HTTP $code" >&2
+              return 1
+            fi
+            tr -d '\r' < "$RUNNER_TEMP/upstream-headers" \
+              | awk 'tolower($1) == "docker-content-digest:" { print $2 }'
+          }
+
+          # Prints the digests of the images of an upstream tag, one per
+          # architecture, without its attestations. A GET: it counts against
+          # the pull limit, so it is asked only where two tags differ.
+          upstream_images() { # $1 = tag
+            curl -fsS "${RETRY[@]}" -H "Authorization: Bearer $HUB_TOKEN" "${ACCEPT[@]}" \
+              "https://registry-1.docker.io/v2/${UPSTREAM_REPOSITORY}/manifests/$1" \
+              | jq -r '[.manifests[]? | select(.platform.architecture != "unknown") | .digest] | sort | join(" ")'
+          }
+
+          # What is published, read anonymously: the package is public, and
+          # it need not be linked to this repository to be read. The package
+          # of a rehearsal is private and is read with this run's token.
+          GHCR_AUTH=()
+          if [ "$REHEARSAL" = "true" ]; then
+            GHCR_AUTH=(-u "$GITHUB_ACTOR:$GH_TOKEN")
+          fi
+          GHCR_TOKEN=$(curl -fsSL "${RETRY[@]}" "${GHCR_AUTH[@]}" \
+            "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull" | jq -r .token)
+          if [ -z "$GHCR_TOKEN" ] || [ "$GHCR_TOKEN" = "null" ]; then
+            die "no ghcr.io token for ${IMAGE#ghcr.io/}"
+          fi
+
+          # ---- One decision per minor --------------------------------------
+          CODE_KEY=$(git rev-parse HEAD:clickhouse-wrapper HEAD:common HEAD:Cargo.toml HEAD:Cargo.lock | sha256sum | cut -c1-16)
+
+          BUILD='[]'
+          PUBLISH='[]'
+          SUMMARY=("| Minor | Server | Base | Decision |" "|---|---|---|---|")
+          for minor in "${MINORS[@]}"; do
+            release=${ENGINE_RELEASE[$minor]:-}
+            if [ -n "$release" ]; then
+              # Railway's build: both architectures on the exact release the
+              # binary was compiled from, the binary itself in amd64 only.
+              version=$release
+              engine_record="railway:$release"
+              amd64_engine=railway
+              amd64_engine_image="$ENGINE_IMAGE:$release"
+            else
+              version=$minor
+              engine_record=official
+              amd64_engine=official
+              amd64_engine_image=scratch
+            fi
+
+            code=$(curl -sS "${RETRY[@]}" -o "$RUNNER_TEMP/published.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $GHCR_TOKEN" "${ACCEPT[@]}" \
+              "https://ghcr.io/v2/${IMAGE#ghcr.io/}/manifests/$minor")
+            case "$code" in
+              200)
+                published_key=$(jq -r '.annotations["railway.content-key"] // empty' "$RUNNER_TEMP/published.json")
+                published_engine=$(jq -r '.annotations["railway.clickhouse-engine"] // empty' "$RUNNER_TEMP/published.json")
+                ;;
+              404)
+                published_key=
+                published_engine=
+                ;;
+              *)
+                die "cannot read what is published as $IMAGE:$minor (HTTP $code)"
+                ;;
+            esac
+
+            # engine/releases.txt is what keeps a minor on Railway's build. If
+            # its line goes away by mistake (a bad merge, a bad edit), this is
+            # the run that would put the official binary back: stop instead.
+            if [ "$engine_record" = "official" ] && [[ "$published_engine" == railway:* ]] && [ "$ALLOW_OFFICIAL_OVER_RAILWAY" != "true" ]; then
+              die "$IMAGE:$minor is published with Railway's server build ($published_engine) and $ENGINE_RELEASES_FILE no longer lists $minor. Put its line back, or run this workflow by hand with allow_official_over_railway if the official server is what $minor should go back to."
+            fi
+
+            base_digest=$(upstream_digest "$version") || base_digest=
+            engine_digest=
+            if [ -n "$release" ]; then
+              engine_digest=$(docker buildx imagetools inspect "$amd64_engine_image" --format '{{json .Manifest.Digest}}' | tr -d '"') || engine_digest=
+            fi
+
+            # A Railway minor stays on the release its binary was compiled from.
+            # When upstream's <minor> tag is another image, upstream released a
+            # patch that this minor does not have: its binary has to be
+            # compiled and its line changed by hand, so say it on every run.
+            behind=
+            if [ -n "$release" ] && [ -n "$base_digest" ]; then
+              minor_digest=$(upstream_digest "$minor") || minor_digest=
+              if [ -n "$minor_digest" ] && [ "$minor_digest" != "$base_digest" ]; then
+                # Two tags of one release can differ in their attestations
+                # alone (23.3 and 23.3.22.3 do): compare the images.
+                minor_images=$(upstream_images "$minor") || minor_images=
+                release_images=$(upstream_images "$version") || release_images=
+                if [ -n "$minor_images" ] && [ -n "$release_images" ] && [ "$minor_images" != "$release_images" ]; then
+                  behind=", upstream's $minor is past it"
+                  echo "::warning::$minor is published on $release with Railway's server build and ${UPSTREAM_REPOSITORY}:$minor is now another release. $minor stays on $release until its binary is compiled for the new release and its line in $ENGINE_RELEASES_FILE changes."
+                fi
+              fi
+            fi
+
+            if [ -z "$base_digest" ]; then
+              echo "::warning::cannot read ${UPSTREAM_REPOSITORY}:$version; building $minor unconditionally"
+              key="gate-error-$GITHUB_SHA"
+              decision="build (base unreadable)"
+            elif [ -n "$release" ] && [ -z "$engine_digest" ]; then
+              echo "::warning::cannot read $amd64_engine_image (is it pushed, and does this repository have Actions read access to the package?); building $minor unconditionally"
+              key="gate-error-$GITHUB_SHA"
+              decision="build (engine image unreadable)"
+            else
+              key=$(printf '%s\n' "$CODE_KEY" "$engine_record" "$version" "$base_digest" "$engine_digest" | sha256sum | cut -c1-32)
+              if [ "$FORCE" = "true" ]; then
+                decision="build (forced)"
+              elif [ "$key" = "$published_key" ]; then
+                decision="skip (unchanged)"
+              elif [ -z "$published_key" ]; then
+                decision="build (no key on the published image)"
+              else
+                decision="build (changed)"
+              fi
+            fi
+
+            SUMMARY+=("| $minor | $engine_record$behind | \`${base_digest:-unreadable}\` | $decision |")
+            echo "$minor: $engine_record on ${UPSTREAM_REPOSITORY}:$version -> $decision"
+            if [[ "$decision" == skip* ]]; then
+              continue
+            fi
+
+            BUILD=$(jq -c \
+              --arg minor "$minor" --arg version "$version" --arg key "$key" \
+              --arg engine "$amd64_engine" --arg engine_image "$amd64_engine_image" \
+              '. + [
+                {minor: $minor, arch: "amd64", runner: "ubuntu-latest", version: $version, engine: $engine, engine_image: $engine_image, key: $key},
+                {minor: $minor, arch: "arm64", runner: "ubuntu-24.04-arm", version: $version, engine: "official", engine_image: "scratch", key: $key}
+              ]' <<<"$BUILD")
+            PUBLISH=$(jq -c \
+              --arg minor "$minor" --arg key "$key" --arg engine_record "$engine_record" \
+              '. + [{minor: $minor, key: $key, engine_record: $engine_record}]' <<<"$PUBLISH")
+          done
+
+          COUNT=$(jq 'length' <<<"$PUBLISH")
+          echo "building $COUNT of ${#MINORS[@]} minors at $SHA7 as $IMAGE"
+          {
+            echo "### $COUNT of ${#MINORS[@]} minors to build at \`$SHA7\`"
+            echo
+            if [ "$REHEARSAL" = "true" ]; then
+              echo "Rehearsal: published as \`$IMAGE\`, no tag a customer pulls is moved."
+              echo
+            fi
+            printf '%s\n' "${SUMMARY[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "sha7=$SHA7"
+            echo "count=$COUNT"
+            echo "build=$(jq -c '{include: .}' <<<"$BUILD")"
+            echo "publish=$(jq -c '{include: .}' <<<"$PUBLISH")"
+          } >> "$GITHUB_OUTPUT"
+
+  # Build the wrapper binary once per architecture, each on a runner of that
+  # architecture (a Rust release build under QEMU takes far longer). Tagged
+  # with the commit, so the builds below copy the binary of this run's commit.
+  build-rust-binaries:
+    name: build-rust-binaries (${{ matrix.arch }})
+    needs: plan
+    if: ${{ needs.plan.outputs.count != '0' }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push rust binaries for ${{ matrix.arch }}
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./clickhouse-wrapper/Dockerfile
+          target: rust-binaries
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          tags: ${{ env.RUST_BINARIES_IMAGE }}:${{ needs.plan.outputs.sha7 }}-${{ matrix.arch }}
+
+  # One job per minor and architecture, each on a runner of that architecture:
+  # the checks the Dockerfile runs on the server (its version, what Railway's
+  # build offers, the 23.3 floor) then run on real hardware for both.
+  # Nothing here moves a tag: the image is pushed by digest only and the
+  # publish job below names it, once both architectures of a minor exist.
+  build:
+    name: build (${{ matrix.minor }}, ${{ matrix.arch }})
+    needs: [plan, build-rust-binaries]
+    if: ${{ needs.plan.outputs.count != '0' }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      # The Dockerfile refuses to build on purpose (a server older than 23.3,
+      # a Railway build of another release or with a feature missing). One
+      # minor failing must not cancel the others.
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.build) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # pull: the base tag of an official minor moves with upstream's patch
+      # releases. No build cache: every published image ran the Dockerfile's
+      # checks and installed HAProxy from the distribution as it is today.
+      - name: Build and push Docker image for ${{ matrix.arch }} by digest
+        id: build
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./clickhouse-wrapper/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          pull: true
+          build-args: |
+            CLICKHOUSE_VERSION=${{ matrix.version }}
+            CLICKHOUSE_ENGINE=${{ matrix.engine }}
+            CLICKHOUSE_ENGINE_IMAGE=${{ matrix.engine_image }}
+          build-contexts: |
+            rust-binaries=docker-image://${{ env.RUST_BINARIES_IMAGE }}:${{ needs.plan.outputs.sha7 }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            railway.content-key=${{ matrix.key }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DIGEST" ]; then
+            echo "::error::the build reported no digest"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/digests"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/$ARCH"
+
+      - name: Hand the digest to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.minor }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  # Join the two architectures of a minor under its tags. Runs for every
+  # planned minor even when some builds failed: a minor with both images is
+  # published, a minor missing one fails here and keeps its tags, and the run
+  # ends red.
+  publish:
+    name: publish (${{ matrix.minor }})
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.outputs.count != '0' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.publish) }}
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch the digests of this minor
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digest-${{ matrix.minor }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      # <minor> moves to this build. <minor>-<sha7> is written once: the first
+      # build of a minor at a commit keeps that name for good. A later build at
+      # the same commit (the nightly run after upstream released a patch, or a
+      # forced run) moves <minor> only, so a service pinned to <minor>-<sha7>
+      # never changes under its owner.
+      - name: Publish the tags
+        env:
+          MINOR: ${{ matrix.minor }}
+          KEY: ${{ matrix.key }}
+          ENGINE_RECORD: ${{ matrix.engine_record }}
+          SHA7: ${{ needs.plan.outputs.sha7 }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          SOURCES=()
+          for arch in amd64 arm64; do
+            if [ ! -s "$RUNNER_TEMP/digests/$arch" ]; then
+              echo "::error::$MINOR: this run built no $arch image (see its build job). Nothing is published for $MINOR and its tags stay where they were."
+              exit 1
+            fi
+            SOURCES+=("$IMAGE@$(cat "$RUNNER_TEMP/digests/$arch")")
+          done
+
+          TWIN="$MINOR-$SHA7"
+          # Anonymous for the public image, this run's token for a rehearsal's.
+          GHCR_AUTH=()
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            GHCR_AUTH=(-u "$GITHUB_ACTOR:$GH_TOKEN")
+          fi
+          GHCR_TOKEN=$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "${GHCR_AUTH[@]}" \
+            "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull" | jq -r .token)
+          if [ -z "$GHCR_TOKEN" ] || [ "$GHCR_TOKEN" = "null" ]; then
+            echo "::error::no ghcr.io token for ${IMAGE#ghcr.io/}"
+            exit 1
+          fi
+          code=$(curl -sS --retry 5 --retry-all-errors --retry-delay 5 -I -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GHCR_TOKEN" \
+            -H "Accept: application/vnd.oci.image.index.v1+json" \
+            -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+            -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+            -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+            "https://ghcr.io/v2/${IMAGE#ghcr.io/}/manifests/$TWIN")
+          # <minor> first: if the push stops halfway, the twin is still free
+          # and a re-run writes both names on one image.
+          case "$code" in
+            404)
+              TAGS=(-t "$IMAGE:$MINOR" -t "$IMAGE:$TWIN")
+              ;;
+            200)
+              echo "::notice::$IMAGE:$TWIN already exists and stays as it is; only $IMAGE:$MINOR moves"
+              TAGS=(-t "$IMAGE:$MINOR")
+              ;;
+            *)
+              echo "::error::cannot tell whether $IMAGE:$TWIN exists (HTTP $code); nothing is published for $MINOR"
+              exit 1
+              ;;
+          esac
+
+          # The annotations are what the plan job reads on the next run.
+          docker buildx imagetools create \
+            --annotation "index:railway.content-key=$KEY" \
+            --annotation "index:railway.clickhouse-engine=$ENGINE_RECORD" \
+            "${TAGS[@]}" "${SOURCES[@]}"
+
+          docker buildx imagetools inspect "$IMAGE:$MINOR"

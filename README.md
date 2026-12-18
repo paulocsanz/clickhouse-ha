@@ -412,6 +412,13 @@ docker run --rm -v ch-engine:/work -v "$PWD/engine:/patch:ro" -e TAG=v24.12.6.70
 # /work/out/v24.12.6.70-stable/x86_64/clickhouse, and engine.patch beside it
 ```
 
+`engine/releases.txt` lists the minors published with this build and the release each binary was compiled from.
+`.github/workflows/build-and-push.yml` builds the image of every minor from it: a listed minor on that exact
+release, with the binary of `ghcr.io/railwayapp-templates/clickhouse-ha-engine:<release>` in the amd64 image (the
+arm64 image keeps the official server); any other minor on upstream's `<minor>` tag, built again when upstream
+releases a patch. A listed minor does not follow upstream's patch releases: the workflow warns when upstream is
+past it, and it moves when the binary of the new release is pushed and its line changes.
+
 ### Upstream versions
 
 One image per upstream `major.minor`, tagged with it: a conversion to a cluster pins every node to the version the
