@@ -917,6 +917,12 @@ check "the wrapper refuses to start" eventually 20 bash -c \
 docker rm -fv "$PREFIX-open" >/dev/null
 
 echo "== replication turned off: the first replica is standalone again"
+# A table dropped a moment before: its metadata waits in metadata_dropped until the server removes its
+# data, eight minutes by default, still with its replicated engine.
+query "$S1" "CREATE TABLE app.dropped_before (x UInt8) ENGINE = ReplicatedMergeTree ORDER BY x" >/dev/null
+query "$S1" "DROP TABLE app.dropped_before" >/dev/null
+check "a table dropped a moment ago still has its metadata" \
+	docker exec "$S1" sh -c 'ls /var/lib/clickhouse/metadata_dropped | grep -q "^app\.dropped_before\."'
 docker stop -t 60 "$S1" >/dev/null
 docker rm "$S1" >/dev/null
 docker rm -f "$S2" "$S3" "$EDGE" "$K1" "$K2" "$K3" >/dev/null
