@@ -217,12 +217,10 @@ What turning replication on does to a server that has data, with no query from y
   mode; there the query waits 30 seconds (`distributed_ddl_task_timeout`) and answers with an empty status for
   the replica that did not report (`null_status_on_timeout`).
   A query sent `ON CLUSTER` (`CREATE DATABASE`, `CREATE USER`) waits for every host of the cluster. From 24.11 the
-  same mode leaves out the one that is down. From 24.1 to 24.10 it does not, and neither do 25.8 and 25.9 on a
-  database's own cluster (`ON CLUSTER <CLICKHOUSE_DB>`): they list its replicas by their container hostnames, look
-  for each one's mark of being up under that name, find none and wait for them all. On those releases the
-  wrapper sets the 30 seconds too: such a query answers after 30 seconds with an empty status for the replica
-  that is down, and that one runs it when it is back. A query of a replicated database reaches those 30 seconds
-  only when a replica that is up has not applied the change by then; it gets the same empty status and no error.
+  same mode leaves out the one that is down. From 24.1 to 24.10 it does not. On those releases the wrapper sets
+  the 30 seconds too: such a query answers after 30 seconds with an empty status for the replica that is down,
+  and that one runs it when it is back. A query of a replicated database reaches those 30 seconds only when a
+  replica that is up has not applied the change by then; it gets the same empty status and no error.
 - A dropped database stays dropped, whether one replica dropped its copy or every one did (the table above).
   Keeper lists a database for as long as one replica has it, a stopped one included, and a replica creates what
   Keeper lists and it lacks: that is how it joins. So each replica keeps a record on the volume
@@ -264,8 +262,8 @@ release:
 | Upstream | Cluster to name | Example |
 |---|---|---|
 | 25.12 and later | the one named after a replicated database | `clusterAllReplicas('railway', system.query_log)` |
-| 25.10, 25.11 | either | |
-| 24.1 to 25.9 | `all_replicas` | `clusterAllReplicas('all_replicas', system.query_log)` |
+| 25.8 to 25.11 | either | |
+| 24.1 to 25.7 | `all_replicas` | `clusterAllReplicas('all_replicas', system.query_log)` |
 | 23.x | none: ask each replica | |
 
 ```sql
@@ -273,11 +271,9 @@ SELECT hostName(), count() FROM clusterAllReplicas('railway', system.query_log) 
 ```
 
 - The cluster of a database is every replica registered for it, the ones that are down included: the query fails
-  while one is down, unless you add `SETTINGS skip_unavailable_shards = 1`. Before 25.10 it does not answer at all
-  beyond the replica asked. On 25.8 and 25.9 the server lists the other replicas by their container hostnames,
-  which no other container resolves, and has no setting for it (`DNS_ERROR`). Before 25.8 the other replica is
-  reached and refuses the query (`Authentication failed`): the secret between the replicas of a database is a
-  setting of each database there, not of the server.
+  while one is down, unless you add `SETTINGS skip_unavailable_shards = 1`. Before 25.8 it does not answer at all
+  beyond the replica asked: the other replica is reached and refuses the query (`Authentication failed`), because
+  the secret between the replicas of a database is a setting of each database there, not of the server.
 - `all_replicas` is the replicas that are up, by private domain. Each one registers itself in Keeper
   (`/clickhouse/discovery/all_replicas`) for as long as it runs; none is told the list. A replica that dies leaves
   the cluster when its Keeper session ends (17 and 24 seconds in two runs); until then the query fails on it.
@@ -446,12 +442,13 @@ What differs before 25.8, and the wrapper handles:
   new replica from log pointer 1"). `/health` answers 503 until that second start is up. Writing to Keeper through
   the server (`allow_zookeeper_write`) is on for that one start only, told by a file on the volume
   (`railway-registration-pending`), so a start stopped halfway is picked up by the next.
-- **A replica is tied to the container's hostname.** The id a server registers a replica under carries the name it
-  takes for its own, and before 25.8 a server that finds another name there refuses the replica
-  (`REPLICA_ALREADY_EXISTS`) and leaves the database read-only. On the platform the hostname is the container id,
-  new at every deploy. The wrapper puts `RAILWAY_PRIVATE_DOMAIN` first for the hostname in `/etc/hosts`, so the
-  name the server takes (`fqdn()`) is the private domain, on every deploy. Where it cannot, it registers nothing
-  and creates no database, and says so in the log.
+- **A replica is tied to the container's hostname**, and this one lasts until 25.9. Before 25.10 the id a server
+  registers a replica under carries the name it takes for its own, and a server that finds another name there
+  refuses the replica (`REPLICA_ALREADY_EXISTS`) and leaves the database read-only; of those releases only 25.8
+  takes the replica as its own. On the platform the hostname is the container id, new at every deploy. The
+  wrapper puts `RAILWAY_PRIVATE_DOMAIN` first for the hostname in `/etc/hosts`, so the name the server takes
+  (`fqdn()`) is the private domain, on every deploy. Before 25.8, where it cannot, it registers nothing and
+  creates no database, and says so in the log.
 - **The cluster named after a database does not answer** beyond the replica asked: see "Querying every replica".
 - **A `Replicated` database is experimental before 24.4.** The profile the configured user gets with replication
   on (`railway_replicated`) turns `allow_experimental_database_replicated` on there.

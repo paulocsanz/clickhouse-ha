@@ -139,9 +139,10 @@ async fn run_server(args: &[String]) -> Result<()> {
             registration::clear_pending(&config.data_dir)?;
         }
     }
-    if let (Some(replication), false) = (&config.replication, registers_itself) {
+    if let (Some(replication), true) = (&config.replication, host_name::is_recorded(release)) {
         // Without it the databases of this replica are read-only after the
-        // next deploy; the wrapper then refuses to register or create one.
+        // next deploy (25.8 excepted); before 25.8 the wrapper then refuses to
+        // register or create one.
         if let Err(e) = host_name::ensure(&replication.interserver_host) {
             error!(error = %format!("{e:#}"), "cannot give the server a name that outlives the container");
         }

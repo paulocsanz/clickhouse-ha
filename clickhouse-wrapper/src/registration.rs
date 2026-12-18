@@ -36,8 +36,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// The first release with `SYSTEM RESTORE DATABASE REPLICA`, and the first
-/// that takes a replica registered from another hostname as its own.
+/// The first release with `SYSTEM RESTORE DATABASE REPLICA`.
 const FIRST_RELEASE_THAT_REGISTERS: (u32, u32) = (25, 8);
 const PENDING_MARK: &str = "railway-registration-pending";
 
