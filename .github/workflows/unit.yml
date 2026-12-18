@@ -1,0 +1,39 @@
+name: Unit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: unit-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The compiler the image is built with: the release of the `FROM rust:`
+      # line of the Dockerfile, read from it so the two cannot drift apart.
+      - name: Install the Rust toolchain of the image build
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^FROM rust:\([0-9][0-9.]*\)-.*/\1/p' clickhouse-wrapper/Dockerfile)
+          if [ -z "$VERSION" ]; then
+            echo "::error::clickhouse-wrapper/Dockerfile has no 'FROM rust:<release>-' line"
+            exit 1
+          fi
+          echo "rust ${VERSION}"
+          rustup toolchain install "$VERSION" --profile minimal
+          rustup default "$VERSION"
+
+      - name: Rust unit tests
+        run: cargo test --locked
