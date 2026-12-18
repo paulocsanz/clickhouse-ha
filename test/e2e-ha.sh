@@ -212,20 +212,21 @@ release() { # release <container>: 2508 for 25.8.33.6
 	query "$1" "SELECT toUInt32(splitByChar('.', version())[1]) * 100 + toUInt32(splitByChar('.', version())[2])"
 }
 
-# Before 25.8 a server refuses its own replica of a database once the
-# container's hostname changes, so the wrapper makes the name the server takes
-# for its own the one the others reach it at.
+# Before 25.10 a server records its replica of a database under the name it
+# takes for its own, and all but 25.8 refuse the replica once the container's
+# hostname changes. So the wrapper makes that name the one the others reach
+# the server at.
 names_itself_as_reached() { # names_itself_as_reached <container>
-	[ "$(release "$1")" -lt 2508 ]
+	[ "$(release "$1")" -lt 2510 ]
 }
 
-# From 25.10 a replicated database lists its replicas by the name the others
-# reach them at, and its cluster answers. On 25.8 and 25.9 it lists them by the
-# container's hostname. Before 25.8 the name resolves (above), but the
-# database does not read the secret between the replicas from the server's
-# configuration, and the other replica refuses the query.
+# From 25.8 the cluster of a replicated database answers: it lists its
+# replicas by the name the others reach them at, which before 25.10 is the
+# name above. Before 25.8 the name resolves too, but the database does not
+# read the secret between the replicas from the server's configuration, and
+# the other replica refuses the query.
 database_cluster_resolves() { # database_cluster_resolves <container>
-	[ "$(release "$1")" -ge 2510 ]
+	[ "$(release "$1")" -ge 2508 ]
 }
 
 # From 24.1 to 25.11 the image declares all_replicas. Before, its discovery
@@ -556,7 +557,7 @@ is "the container's hostname is not the name the others reach it at" "$(query "$
 docker exec "$S1" getent hosts "c-s2.$PREFIX.invalid" >/dev/null &&
 	fail "and no other replica resolves its full name" || pass "and no other replica resolves its full name"
 if names_itself_as_reached "$S2"; then
-	is "before 25.8 the server takes the name the others reach it at for its own" "$(query "$S2" "SELECT fqdn()")" "$S2"
+	is "before 25.10 the server takes the name the others reach it at for its own" "$(query "$S2" "SELECT fqdn()")" "$S2"
 else
 	is "the server takes the container's full name for its own" "$(query "$S2" "SELECT fqdn()")" "c-s2.$PREFIX.invalid"
 fi
@@ -585,16 +586,10 @@ if database_cluster_resolves "$S1"; then
 	is "the database's own cluster answers one row per replica" "$(replicas_of "$S1" app)" "id-$S1,id-$S2"
 	is "asked on the other replica too" "$(replicas_of "$S2" app)" "id-$S1,id-$S2"
 	is "and so does the cluster of a database created later" "$(replicas_of "$S2" later)" "id-$S1,id-$S2"
-elif names_itself_as_reached "$S1"; then
+else
 	grep -q "Received from $S2:9000.*Authentication failed" <<<"$(query "$S1" "SELECT 1 FROM clusterAllReplicas('app', system.one)" 2>&1)" &&
 		pass "before 25.8 the database's own cluster reaches the other replica, which refuses the query" ||
 		fail "before 25.8 the database's own cluster reaches the other replica, which refuses the query"
-else
-	# The row of the node asked, then the other replica by a name nobody
-	# resolves. No setting changes the name on 25.8 and 25.9.
-	grep -q "c-s2.$PREFIX.invalid.*DNS_ERROR" <<<"$(query "$S1" "SELECT 1 FROM clusterAllReplicas('app', system.one)" 2>&1)" &&
-		pass "on 25.8 and 25.9 the database's own cluster names the other replica by its container hostname" ||
-		fail "on 25.8 and 25.9 the database's own cluster names the other replica by its container hostname"
 fi
 query "$S1" "SELECT * FROM system.named_collections FORMAT Vertical" 2>&1 | grep -q "$(printf 'railway-clickhouse-cluster:e2e-interserver' | openssl dgst -sha256 -r | cut -d' ' -f1)" &&
 	fail "the secret between the replicas is not shown to the user" ||
@@ -726,9 +721,8 @@ ddl_took=$((SECONDS - ddl_started))
 	pass "and the query does not wait three minutes for the dead replica (${ddl_took}s)" ||
 	fail "and the query does not wait three minutes for the dead replica (${ddl_took}s, limit 45s)"
 # A query sent ON CLUSTER waits for every host of the cluster. From 24.11 the
-# same mode leaves the dead one out; from 24.1 to 24.10 it does not, and on
-# 25.8 and 25.9 it finds no host up on the database's own cluster and waits for
-# them all. The wrapper bounds the wait there as it does before 24.1.
+# same mode leaves the dead one out; from 24.1 to 24.10 it does not, and the
+# wrapper bounds the wait there as it does before 24.1.
 on_cluster_started=$SECONDS
 query "$S2" "CREATE DATABASE made_on_cluster ON CLUSTER app ENGINE = Replicated('/clickhouse/databases/made_on_cluster', '{shard}', '{replica}')" >/dev/null 2>&1 &&
 	pass "a query sent ON CLUSTER runs with a replica down" ||

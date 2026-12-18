@@ -1,18 +1,20 @@
-//! The name a server before 25.8 takes for its own.
+//! The name a server before 25.10 takes for its own.
 //!
 //! A replicated database records in Keeper which host registered each replica:
-//! `<the server's own name>:<native port>:<database UUID>`. Before 25.8, a
-//! server that finds another host's name under its own replica refuses the
-//! database ("Replica ... already exists") and leaves it read-only: no
-//! `CREATE`, `ALTER` or `DROP` in it, on that replica, until the name matches
-//! again. The server's own name is the canonical name of the container's
-//! hostname, and on the platform the hostname is the container id: every
-//! deploy is another host.
+//! `<the server's own name>:<native port>:<database UUID>`. A server that
+//! finds another host's name under its own replica refuses the database
+//! ("Replica ... already exists") and leaves it read-only: no `CREATE`,
+//! `ALTER` or `DROP` in it, on that replica, until the name matches again.
+//! The server's own name is the canonical name of the container's hostname,
+//! and on the platform the hostname is the container id: every deploy is
+//! another host.
 //!
-//! From 25.8 the server accepts a replica whose database UUID is its own, and
-//! from 25.10 it records `interserver_http_host` instead of the hostname.
+//! From 25.10 the server records `interserver_http_host` instead of the
+//! hostname. Before that, only 25.8 accepts a replica whose database UUID is
+//! its own; 25.9 ended without that change and refuses it like the releases
+//! before 25.8.
 //!
-//! So, before 25.8, the wrapper makes the canonical name the one thing that
+//! So, before 25.10, the wrapper makes the canonical name the one thing that
 //! does not change between deploys: the name the other replicas reach this
 //! one at. One line at the top of `/etc/hosts`: the address the hostname
 //! already resolves to, that name, then the hostname. The database's own
@@ -24,6 +26,16 @@ use anyhow::{Context, Result};
 use tracing::info;
 
 const HOSTS: &str = "/etc/hosts";
+
+/// The first release that records `interserver_http_host` for a replica, not
+/// the name the server takes for its own.
+const FIRST_RELEASE_THAT_RECORDS_THE_INTERSERVER_HOST: (u32, u32) = (25, 10);
+
+/// Whether the server records a replica under the name it takes for its own.
+/// A release that cannot be read is taken for a current one.
+pub fn is_recorded(release: Option<(u32, u32)>) -> bool {
+    release.is_some_and(|release| release < FIRST_RELEASE_THAT_RECORDS_THE_INTERSERVER_HOST)
+}
 
 /// The fields of a hosts line, without its comment.
 fn fields(line: &str) -> Vec<&str> {
@@ -99,6 +111,17 @@ mod tests {
             with_canonical_name("127.0.0.1 localhost\n", "abc", "db.internal").unwrap(),
             "127.0.0.1\tdb.internal abc\n127.0.0.1 localhost\n"
         );
+    }
+
+    #[test]
+    fn the_name_is_recorded_before_25_10() {
+        for release in [(23, 3), (24, 8), (25, 7), (25, 8), (25, 9)] {
+            assert!(is_recorded(Some(release)), "{release:?}");
+        }
+        for release in [(25, 10), (25, 12), (26, 8)] {
+            assert!(!is_recorded(Some(release)), "{release:?}");
+        }
+        assert!(!is_recorded(None));
     }
 
     #[test]
