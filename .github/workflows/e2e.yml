@@ -1,0 +1,177 @@
+name: E2E
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: >-
+          ClickHouse releases to run, separated by spaces: a minor (24.10) or an
+          exact release (25.8.33.6). Empty runs the first release of every
+          behaviour the wrapper and the suites tell apart.
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  # A run started by hand has a group of its own: it neither cancels the run
+  # of a push to the same branch nor is cancelled by one.
+  group: e2e-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The wrapper is compiled once. The Rust stage of the Dockerfile does not
+  # read CLICKHOUSE_VERSION, so every release of the matrix takes the same
+  # binary: this job builds that stage alone and leaves it in the cache the
+  # matrix jobs read. A wrapper that does not compile stops the run here.
+  wrapper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    outputs:
+      versions: ${{ steps.versions.outputs.versions }}
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # A pull request and a push run one release on each side of every gate:
+      # the oldest (23.3), the last that keeps a Keeper path as written
+      # (24.8), the first that registers a database while running (25.8), the
+      # one with a defect of its own (25.9), the first without all_replicas
+      # (25.12), the default of the Dockerfile (26.8) and the newest (26.11).
+      # A run started by hand takes the releases it was given, or the first
+      # release of every behaviour the code tells apart.
+      - name: Choose the releases
+        id: versions
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          ASKED: ${{ inputs.versions }}
+        run: |
+          set -euo pipefail
+          GATES_BOTH_SIDES="23.3 24.8 25.8 25.9 25.12 26.8 26.11"
+          EVERY_GATE="23.3 23.8 24.1 24.2 24.4 24.7 24.8 24.9 24.11 25.8 25.9 25.10 25.12 26.1 26.3 26.8 26.10 26.11"
+          if [ "$EVENT" = workflow_dispatch ]; then
+            read -r -a chosen <<<"${ASKED//,/ }"
+            [ "${#chosen[@]}" -gt 0 ] || read -r -a chosen <<<"$EVERY_GATE"
+          else
+            read -r -a chosen <<<"$GATES_BOTH_SIDES"
+          fi
+          for version in "${chosen[@]}"; do
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+){0,2}$ ]]; then
+              echo "::error::not a ClickHouse release: ${version}"
+              exit 1
+            fi
+          done
+          VERSIONS=$(jq -cn '$ARGS.positional' --args "${chosen[@]}")
+          echo "releases ${VERSIONS}"
+          echo "versions=${VERSIONS}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build the wrapper binary
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./clickhouse-wrapper/Dockerfile
+          target: rust-binaries
+          platforms: linux/amd64
+          cache-from: type=gha,scope=wrapper
+          # A cache that cannot be written costs each matrix job its own
+          # compile, not the run.
+          cache-to: type=gha,scope=wrapper,mode=max,ignore-error=true
+
+  # Both suites on the image of each release, built on the official server.
+  e2e:
+    name: e2e (${{ matrix.clickhouse_version }})
+    needs: wrapper
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+
+    strategy:
+      fail-fast: false
+      matrix:
+        clickhouse_version: ${{ fromJSON(needs.wrapper.outputs.versions) }}
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # Only the Rust stage comes from the cache. What is left is the upstream
+      # image and one package on top of it: kept per release, that would put
+      # every upstream image in this repository's cache.
+      - name: Build clickhouse-ha image
+        id: build
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./clickhouse-wrapper/Dockerfile
+          build-args: |
+            CLICKHOUSE_VERSION=${{ matrix.clickhouse_version }}
+          platforms: linux/amd64
+          tags: clickhouse-ha-e2e:${{ matrix.clickhouse_version }}
+          load: true
+          cache-from: type=gha,scope=wrapper
+
+      # Each suite has a limit of its own, below the job's: a suite that hangs
+      # fails its step, and the steps that keep its log still run.
+      - name: Run the standalone suite
+        shell: bash
+        timeout-minutes: 20
+        env:
+          CLICKHOUSE_VERSION: ${{ matrix.clickhouse_version }}
+          IMAGE: clickhouse-ha-e2e:${{ matrix.clickhouse_version }}
+          ADMIN_USER: railway
+        run: |
+          ./test/e2e.sh 2>&1 | tee "e2e-${CLICKHOUSE_VERSION}.log"
+          exit "${PIPESTATUS[0]}"
+
+      # Also after a standalone suite that failed: one run says what each
+      # suite makes of the release.
+      - name: Run the cluster suite
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 60
+        env:
+          CLICKHOUSE_VERSION: ${{ matrix.clickhouse_version }}
+          IMAGE: clickhouse-ha-e2e:${{ matrix.clickhouse_version }}
+          ADMIN_USER: railway
+        run: |
+          ./test/e2e-ha.sh 2>&1 | tee "e2e-ha-${CLICKHOUSE_VERSION}.log"
+          exit "${PIPESTATUS[0]}"
+
+      # The suites remove their containers when they end, so the logs of the
+      # suites are what is left. A container still here is one of a suite
+      # that was stopped at its limit.
+      - name: Collect failure diagnostics
+        if: failure()
+        env:
+          CLICKHOUSE_VERSION: ${{ matrix.clickhouse_version }}
+        run: |
+          mkdir -p failure-artifacts
+          mv "e2e-${CLICKHOUSE_VERSION}.log" "e2e-ha-${CLICKHOUSE_VERSION}.log" failure-artifacts/ 2>/dev/null || true
+          docker ps -a > failure-artifacts/docker-ps.txt 2>&1 || true
+          docker volume ls > failure-artifacts/docker-volumes.txt 2>&1 || true
+          df -h > failure-artifacts/df.txt 2>&1 || true
+          for c in $(docker ps -aq --filter "label=clickhouse-wrapper-e2e"); do
+            name=$(docker inspect -f '{{.Name}}' "$c" | sed 's|^/||')
+            docker logs --tail 200 "$c" > "failure-artifacts/container-${name}.log" 2>&1 || true
+          done
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-logs-clickhouse-${{ matrix.clickhouse_version }}
+          path: failure-artifacts
+          retention-days: 14
