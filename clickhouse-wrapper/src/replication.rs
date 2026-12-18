@@ -42,7 +42,10 @@
 //! every one on the volume is declared `Atomic` again and its `Replicated*`
 //! tables get their plain engine back. The parts on disk are the same for
 //! both engines; only the metadata files change. This node keeps what it
-//! held: rows another replica had not yet sent it are not here.
+//! held: rows another replica had not yet sent it are not here. A table
+//! dropped in the last minutes still has its metadata, in `metadata_dropped`,
+//! and gets its plain engine back the same way, so the server can load it and
+//! finish the drop.
 
 use crate::client::Client;
 use crate::config::ReplicationConfig;
@@ -371,7 +374,39 @@ pub fn revert_offline(data_dir: &Path) -> Result<Vec<String>> {
         );
         reverted.push(name);
     }
+    revert_dropped_tables(data_dir);
     Ok(reverted)
+}
+
+/// Give the tables that wait in `metadata_dropped` their plain engine back.
+/// A dropped table stays there until the server removes its data, eight
+/// minutes after the `DROP` by default. One still declared
+/// `Replicated*MergeTree` cannot be loaded by a server without Keeper, which
+/// logs an error for it at its first start; with its plain engine the server
+/// loads it and finishes the drop as for any table. A file that does not
+/// read as expected is left to the server, as before.
+fn revert_dropped_tables(data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("metadata_dropped")) else {
+        return;
+    };
+    let mut rewritten = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sql") {
+            continue;
+        }
+        let Ok(sql) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        match plain_engine(&sql).and_then(|plain| plain.map(|plain| replace_file(&path, &plain)).transpose()) {
+            Ok(Some(())) => rewritten += 1,
+            Ok(None) => {}
+            Err(error) => warn!(table = %path.display(), error = format!("{error:#}"), "dropped table left as it is"),
+        }
+    }
+    if rewritten > 0 {
+        info!(tables = rewritten, "dropped tables made standalone");
+    }
 }
 
 /// Declare every user `Atomic` database under `data_dir` replicated and
@@ -1765,6 +1800,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(data.join("metadata/plain.sql")).unwrap(), "ATTACH DATABASE _ UUID 'c'\nENGINE = Atomic\n");
         // Nothing left to do.
         assert!(revert_offline(data).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_table_dropped_a_moment_ago_is_made_standalone_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::create_dir_all(data.join("metadata_dropped")).unwrap();
+        let replicated = "ATTACH TABLE _ UUID 'x'\n(\n    `id` UInt64\n)\nENGINE = ReplicatedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')\nORDER BY id\n";
+        let dropped = data.join("metadata_dropped/app.events.3882fe35-3115-4cc7-abff-826077fd6958.sql");
+        std::fs::write(&dropped, replicated).unwrap();
+        // One that was never replicated, and one that does not read as expected.
+        let plain = data.join("metadata_dropped/app.small.4c49968d-494f-4baf-b7e2-e457ee67e144.sql");
+        std::fs::write(&plain, TABLE).unwrap();
+        let odd = data.join("metadata_dropped/app.odd.a550663f-5c5c-4d86-8270-306ea676d8c9.sql");
+        std::fs::write(&odd, "ATTACH TABLE _ UUID 'z'\n(\n)\nENGINE = ReplicatedMergeTree\n").unwrap();
+
+        // No database left to change, and the odd file stops nothing.
+        assert!(revert_offline(data).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&dropped).unwrap(),
+            "ATTACH TABLE _ UUID 'x'\n(\n    `id` UInt64\n)\nENGINE = MergeTree()\nORDER BY id\n"
+        );
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), TABLE);
+        assert_eq!(std::fs::read_to_string(&odd).unwrap(), "ATTACH TABLE _ UUID 'z'\n(\n)\nENGINE = ReplicatedMergeTree\n");
     }
 
     #[test]
