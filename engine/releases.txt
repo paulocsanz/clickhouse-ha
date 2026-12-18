@@ -15,4 +15,5 @@
 #
 # Push the engine image before adding its line: the build of a minor whose engine image is missing
 # fails, and its tags stay where they were.
+25.12 25.12.11.4
 26.8 26.8.67.13

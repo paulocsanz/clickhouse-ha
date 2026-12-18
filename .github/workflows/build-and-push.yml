@@ -233,6 +233,15 @@ jobs:
               | awk 'tolower($1) == "docker-content-digest:" { print $2 }'
           }
 
+          # Prints the digests of the images of an upstream tag, one per
+          # architecture, without its attestations. A GET: it counts against
+          # the pull limit, so it is asked only where two tags differ.
+          upstream_images() { # $1 = tag
+            curl -fsS "${RETRY[@]}" -H "Authorization: Bearer $HUB_TOKEN" "${ACCEPT[@]}" \
+              "https://registry-1.docker.io/v2/${UPSTREAM_REPOSITORY}/manifests/$1" \
+              | jq -r '[.manifests[]? | select(.platform.architecture != "unknown") | .digest] | sort | join(" ")'
+          }
+
           # What is published, read anonymously: the package is public, and
           # it need not be linked to this repository to be read. The package
           # of a rehearsal is private and is read with this run's token.
@@ -306,8 +315,14 @@ jobs:
             if [ -n "$release" ] && [ -n "$base_digest" ]; then
               minor_digest=$(upstream_digest "$minor") || minor_digest=
               if [ -n "$minor_digest" ] && [ "$minor_digest" != "$base_digest" ]; then
-                behind=", upstream's $minor is past it"
-                echo "::warning::$minor is published on $release with Railway's server build and ${UPSTREAM_REPOSITORY}:$minor is now another release. $minor stays on $release until its binary is compiled for the new release and its line in $ENGINE_RELEASES_FILE changes."
+                # Two tags of one release can differ in their attestations
+                # alone (23.3 and 23.3.22.3 do): compare the images.
+                minor_images=$(upstream_images "$minor") || minor_images=
+                release_images=$(upstream_images "$version") || release_images=
+                if [ -n "$minor_images" ] && [ -n "$release_images" ] && [ "$minor_images" != "$release_images" ]; then
+                  behind=", upstream's $minor is past it"
+                  echo "::warning::$minor is published on $release with Railway's server build and ${UPSTREAM_REPOSITORY}:$minor is now another release. $minor stays on $release until its binary is compiled for the new release and its line in $ENGINE_RELEASES_FILE changes."
+                fi
               fi
             fi
 
